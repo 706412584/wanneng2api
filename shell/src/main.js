@@ -30,6 +30,8 @@ let mainWindow = null;
 let splashWindow = null;
 let tray = null;
 let quitting = false;
+let quitReady = false;
+let shutdownPromise = null;
 let closeAction = 'tray';
 // 壳内无痕登录窗（限制并发，关闭即销毁内存会话）
 const loginWindows = new Set();
@@ -253,7 +255,7 @@ function createMainWindow() {
     loadUiFromManager(apiPort, ui.file);
   }
   mainWindow.once('ready-to-show', () => {
-    if (!store.manager.general.startMinimized || !tray) mainWindow.show();
+    if (!quitting && (!store.manager.general.startMinimized || !tray)) mainWindow.show();
   });
   mainWindow.on('close', (e) => {
     // closeAction=tray：窗口隐藏，进程保留
@@ -278,6 +280,7 @@ function createMainWindow() {
 }
 
 function showMainWindow() {
+  if (quitting) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.show();
     mainWindow.focus();
@@ -376,12 +379,8 @@ function setupSelfUpdater() {
       currentVersion: app.getVersion(),
       supported: selfUpdateSupported(),
       reason: '壳自更新在当前平台不可用（仅 Windows 安装包与 Linux AppImage 支持）',
-      beforeInstall: async () => {
-        // quitAndInstall 会跳过 Electron 的 before-quit 生命周期，先按正常退出收尾。
-        if (tunnelManager) await tunnelManager.stopAll();
-        if (manager) await manager.stopAll();
-        if (api) await api.close();
-      },
+      // quitAndInstall 可能跳过 before-quit，复用同一次退出清理。
+      beforeInstall: prepareShutdown,
     });
     autoUpdater.on('error', (err) => shellLog('warn', `[self-update] ${err.message}`));
     applyProxyToUpdater();
@@ -430,6 +429,7 @@ function applyProxyToUpdater() {
 
 // ── 启动流程 ──
 app.whenReady().then(async () => {
+  if (!gotLock || quitting) return;
   // 1. 读配置（数据目录 %AppData%/wanneng2api）
   const dataDir = process.env.WANNENG_DATA_DIR || path.join(app.getPath('appData'), 'wanneng2api');
   store = new ConfigStore(dataDir);
@@ -484,6 +484,7 @@ app.whenReady().then(async () => {
   }
   try {
     const addr = await api.listen(listen);
+    if (quitting) return;
     api.startAliasSync();
     logger.info(`Manager API listening on ${addr.address}:${addr.port}`);
   } catch (e) {
@@ -522,6 +523,7 @@ app.whenReady().then(async () => {
   try { tunnelManager.startAutoStart(); } catch (e) { logger.error(`外网隧道自启失败: ${e.message}`); }
   await waitForPlatforms(45);
   closeSplash();
+  if (quitting) return;
   showMainWindow();
 
   // 4. 托盘
@@ -533,25 +535,37 @@ app.whenReady().then(async () => {
   setupSelfUpdater();
 });
 
-// ── 退出：反序 stop 平台 → flush 日志 → quit ──
+// ── 退出：反序 stop 平台 → 关闭 API → quit ──
+function prepareShutdown() {
+  if (shutdownPromise) return shutdownPromise;
+  quitting = true;
+  shellLog('info', '开始退出：停止隧道和平台，关闭 Manager API');
+  shutdownPromise = (async () => {
+    try { if (tunnelManager) await tunnelManager.stopAll(); }
+    catch (e) { shellLog('warn', `退出时停止隧道失败: ${e.message}`); }
+    try { if (manager) await manager.stopAll(); }
+    catch (e) { shellLog('warn', `退出时停止平台失败: ${e.message}`); }
+    try { if (api) await api.close(); }
+    catch (e) { shellLog('warn', `退出时关闭 Manager API 失败: ${e.message}`); }
+    applyKeepAwake(false);
+    destroyTray();
+    shellLog('info', '退出清理完成');
+    if (managerLogWriter) managerLogWriter.close();
+    quitReady = true;
+  })();
+  return shutdownPromise;
+}
+
 async function gracefulQuit() {
   if (quitting) return;
-  quitting = true;
-  try { if (tunnelManager) await tunnelManager.stopAll(); } catch (_e) { /* ignore */ }
-  try { if (manager) await manager.stopAll(); } catch (_e) { /* ignore */ }
-  try { if (api) await api.close(); } catch (_e) { /* ignore */ }
-  applyKeepAwake(false);
-  destroyTray();
+  await prepareShutdown();
   app.quit();
 }
 
 app.on('before-quit', (e) => {
-  if (!quitting && ((manager && manager.statusList().some((s) => s.pid))
-    || (tunnelManager && tunnelManager.hasActiveProcesses())
-    || (api && api.aliasSync && api.aliasSync.inflight))) {
-    e.preventDefault();
-    gracefulQuit();
-  }
+  if (quitReady) return;
+  e.preventDefault();
+  gracefulQuit();
 });
 
 app.on('window-all-closed', () => {

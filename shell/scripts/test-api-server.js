@@ -143,6 +143,8 @@ async function main() {
   const aliasSync = {
     status: async () => ({ available: true, selectedKeyId: 'key-a', keys: [], providers: [], conflicts: [] }),
     selectKey: async (keyId) => { aliasCalls.push(['select-key', keyId]); return { ok: true, selectedKeyId: keyId }; },
+    addTarget: async (keyId) => { aliasCalls.push(['target-add', keyId]); return { ok: true, targetKeyIds: [keyId] }; },
+    removeTarget: async (keyId) => { aliasCalls.push(['target-remove', keyId]); return { ok: true, targetKeyIds: [] }; },
     setProvider: async (providerId, authorized) => { aliasCalls.push(['provider-set', providerId, authorized]); return { ok: true, revision: 2 }; },
     request: (reason, options) => { aliasCalls.push(['request', reason, options]); return { ok: true, revision: 3, status: 'idle' }; },
     start: () => { aliasCalls.push(['start']); },
@@ -291,6 +293,12 @@ async function main() {
   ok('alias-sync 状态 200 且不包含原生 Key 对象', as.status === 200 && as.json.selectedKeyId === 'key-a');
   const ask = await req('POST', '/api/magpie/alias-sync', { action: 'select-key', keyId: 'key-b' });
   ok('select-key 202 且只传 keyId', ask.status === 202 && aliasCalls.some((c) => c[0] === 'select-key' && c[1] === 'key-b'));
+  const ata = await req('POST', '/api/magpie/alias-sync', { action: 'target-add', keyId: 'key-b' });
+  ok('target-add 202 且进入添加动作', ata.status === 202 && aliasCalls.some((c) => c[0] === 'target-add' && c[1] === 'key-b'));
+  const atr = await req('POST', '/api/magpie/alias-sync', { action: 'target-remove', keyId: 'key-b' });
+  ok('target-remove 202 且进入移除动作', atr.status === 202 && aliasCalls.some((c) => c[0] === 'target-remove' && c[1] === 'key-b'));
+  const badTarget = await req('POST', '/api/magpie/alias-sync', { action: 'target-add', keyId: 'key-b', models: ['all'] });
+  ok('target-add 直传额外权限字段被拒绝', badTarget.status === 400);
   const ap = await req('POST', '/api/magpie/alias-sync', { action: 'provider-set', providerId: 'wanneng-lingxi', authorized: true });
   ok('provider-set 202 且进入授权动作', ap.status === 202 && aliasCalls.some((c) => c[0] === 'provider-set' && c[2] === true));
   const asyncReq = await req('POST', '/api/magpie/alias-sync', { action: 'sync' });

@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
-  MagpieAliasSync, AliasStateStore, defaultState, readCallerKeys, keyEligibility,
+  MagpieAliasSync, AliasStateStore, readCallerKeys, keyEligibility,
   buildPlan, mergePlan, safeGroupTarget, aliasOf,
 } = require('../src/magpie-alias-sync');
 
@@ -18,6 +18,13 @@ const row = (id, models, extra = {}) => ({
 const key = (models = [], aliases = {}, extra = {}) => ({
   id: KEY_ID, name: 'Magpie', secret: 'fixture-secret-do-not-return',
   models, aliases, ...extra,
+});
+/** mergePlan 接收「目标 Key 账本视图」：沿用 v1 时代的字段名。 */
+const ledgerState = (over = {}) => ({
+  authorizedProviderIds: [], adoptedProviderIds: [],
+  managed: { models: [], aliases: {}, groups: {} },
+  pendingWrite: null, suppressedModels: {}, suppressedAliases: {},
+  disabledBySync: false, conflicts: [], ...over,
 });
 
 function fixture({ providers, groups = [], keys = [key()], onRefresh, onWrite, vendor = {} } = {}) {
@@ -83,7 +90,9 @@ function fixture({ providers, groups = [], keys = [key()], onRefresh, onWrite, v
   return {
     root, sync, calls, providers, groups, keys, callerFile,
     readKey: () => readCallerKeys(callerFile).find((k) => k.id === KEY_ID),
+    readKeyById: (id) => readCallerKeys(callerFile).find((k) => k.id === id),
     readState: () => new AliasStateStore(path.join(dataDir, 'alias-sync.json')).read(),
+    readLedger: (id = KEY_ID) => new AliasStateStore(path.join(dataDir, 'alias-sync.json')).read().keys[id],
     cleanup: async () => { await sync.close(); fs.rmSync(root, { recursive: true, force: true }); },
   };
 }
@@ -92,7 +101,19 @@ async function testStateAndEligibility() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w2a-alias-state-'));
   try {
     const store = new AliasStateStore(path.join(root, 'alias-sync.json'));
-    assert.strictEqual(store.read().selectedKeyId, '');
+    assert.deepStrictEqual(store.read().targetKeyIds, []);
+    // v1 单目标状态自动迁移成 v2，托管账本归属原目标 Key。
+    fs.writeFileSync(store.file, JSON.stringify({
+      version: 1, selectedKeyId: KEY_ID, authorizedProviderIds: ['a'], adoptedProviderIds: ['a'],
+      managed: { models: ['a/one'], aliases: { one: 'a/one' }, groups: {} },
+      providers: {}, disabledBySync: false, pendingWrite: null,
+      suppressedModels: {}, suppressedAliases: {}, conflicts: [{ code: 'old', message: '旧冲突' }], lastSuccessAt: 7,
+    }));
+    const migrated = store.read();
+    assert.strictEqual(migrated.version, 2);
+    assert.deepStrictEqual(migrated.targetKeyIds, [KEY_ID]);
+    assert.deepStrictEqual(migrated.keys[KEY_ID].managed.models, ['a/one']);
+    assert.strictEqual(migrated.keys[KEY_ID].lastSuccessAt, 7);
     fs.writeFileSync(store.file, '{broken');
     assert.throws(() => store.read(), /损坏/);
     assert.strictEqual(keyEligibility(key()).eligible, true);
@@ -123,8 +144,8 @@ async function testPlanner() {
   assert.strictEqual(noGroup.desiredAliases.has('glm'), false, '冲突不能回退第一家');
   assert.strictEqual(noGroup.desiredAliases.get('solo').target, 'a/solo');
 
-  const state = { ...defaultState(), authorizedProviderIds: ['a'], adoptedProviderIds: ['a'],
-    managed: { models: ['a/solo'], aliases: { solo: 'a/solo' }, groups: {} } };
+  const state = ledgerState({ authorizedProviderIds: ['a'], adoptedProviderIds: ['a'],
+    managed: { models: ['a/solo'], aliases: { solo: 'a/solo' }, groups: {} } });
   const merged = mergePlan({
     key: key(['a/solo', 'other/x'], { solo: 'b/changed', manual: 'other/x' }), state,
     planned: {
@@ -186,7 +207,7 @@ async function testStaleRefreshAdoptionAndRevoke() {
     assert(!actual.models.includes('wanneng-lingxi/*'), '授权后 provider/* 收敛为明确模型');
     assert(actual.models.includes('other/manual'));
     assert.strictEqual(actual.models.length, 12);
-    assert.deepStrictEqual(f.readState().adoptedProviderIds, ['wanneng-lingxi']);
+    assert.deepStrictEqual(f.readLedger().adoptedProviderIds, ['wanneng-lingxi']);
     assert(!JSON.stringify(await f.sync.status()).includes('fixture-secret-do-not-return'));
     assert(!fs.readFileSync(path.join(f.root, 'data', 'alias-sync.json'), 'utf8').includes('fixture-secret-do-not-return'));
 
@@ -226,7 +247,7 @@ async function testFailedRefreshKeepsCache() {
     fail = true;
     await f.sync.runNow();
     assert.deepStrictEqual(Object.keys(f.readKey().aliases).sort(), ['one', 'two'], '刷新失败不能把旧模型当成全部删除');
-    assert(f.readState().conflicts.some((c) => c.code === 'provider-models-stale'));
+    assert(f.readLedger().conflicts.some((c) => c.code === 'provider-models-stale'));
   } finally { await f.cleanup(); }
 }
 
@@ -253,7 +274,7 @@ async function testRevisionDuringWrite() {
     release();
     await f.sync.flush();
     assert.strictEqual(f.readKey().off, true, `撤销代次必须清理写入途中完成的 Models：${JSON.stringify({ key: f.readKey(), state: f.readState(), calls: f.calls })}`);
-    assert.strictEqual(f.readState().disabledBySync, true);
+    assert.strictEqual(f.readLedger().disabledBySync, true);
     await f.sync.setProvider('local', true);
     await f.sync.flush();
     assert.strictEqual(f.readKey().off, false, '恢复授权后才能重新启用同步器禁用的 Key');
@@ -277,8 +298,8 @@ async function testManualPermissionsAndCrashRecovery() {
     } finally { await f.cleanup(); }
   }
 
-  const crashed = { ...defaultState(), authorizedProviderIds: ['a'], adoptedProviderIds: ['a'],
-    pendingWrite: { managedModels: ['a/solo'], managedAliases: { solo: 'a/solo' }, groups: {} } };
+  const crashed = ledgerState({ authorizedProviderIds: ['a'], adoptedProviderIds: ['a'],
+    pendingWrite: { managedModels: ['a/solo'], managedAliases: { solo: 'a/solo' }, groups: {} } });
   const recovered = mergePlan({
     key: key(['a/solo'], { solo: 'a/solo' }), state: crashed,
     planned: { desiredModels: new Map(), desiredAliases: new Map(), groupSnapshots: {}, conflicts: [] },
@@ -390,7 +411,7 @@ async function testSuppressionAcrossRuns() {
     await f.sync.runNow();
     assert(!f.readKey().models.includes('local/one'), '第二轮不得复活外部删除的 Model');
     assert(!f.readKey().aliases.one, '第二轮不得复活外部删除的 alias');
-    assert(f.readState().conflicts.some((c) => c.code === 'suppressed-model' || c.code === 'suppressed-alias'));
+    assert(f.readLedger().conflicts.some((c) => c.code === 'suppressed-model' || c.code === 'suppressed-alias'));
     await f.sync.setProvider('local', true);
     await f.sync.flush();
     assert(f.readKey().models.includes('local/one'), '明确重新授权后才允许恢复');
@@ -434,6 +455,51 @@ async function testCallerKeyDrift() {
   } finally { await f.cleanup(); }
 }
 
+async function testMultiTargetKeys() {
+  const KEY_B = 'b'.repeat(24);
+  const f = fixture({
+    providers: [row('local', ['one', 'two'])],
+    keys: [key(['local/*'], {}), key(['local/one'], {}, { id: KEY_B, name: '公益' })],
+  });
+  try {
+    await f.sync.addTarget(KEY_ID);
+    await f.sync.addTarget(KEY_B);
+    await f.sync.setProvider('local', true);
+    await f.sync.flush();
+    for (const id of [KEY_ID, KEY_B]) {
+      const target = f.readKeyById(id);
+      assert.deepStrictEqual(Object.keys(target.aliases).sort(), ['one', 'two'], `目标 ${id} 必须获得裸名 aliases`);
+      assert.deepStrictEqual(target.models.sort(), ['local/one', 'local/two']);
+    }
+    assert.deepStrictEqual(f.readState().targetKeyIds.slice().sort(), [KEY_ID, KEY_B].sort());
+    assert.deepStrictEqual(f.readLedger(KEY_ID).adoptedProviderIds, ['local']);
+    assert.deepStrictEqual(f.readLedger(KEY_B).adoptedProviderIds, ['local']);
+    const status = await f.sync.status();
+    assert.strictEqual(status.targets.length, 2);
+    assert(status.targets.every((t) => t.aliases.used === 2 && !t.lastError));
+    assert.deepStrictEqual(status.usage.aliases, { used: 4, managed: 4, limit: 200 });
+
+    const writes = f.calls.filter((c) => ['models-key', 'aliases-key'].includes(c.action)).length;
+    await f.sync.runNow();
+    assert.strictEqual(f.calls.filter((c) => ['models-key', 'aliases-key'].includes(c.action)).length, writes,
+      '多目标重复同步也应幂等');
+
+    // 移除一个目标：停止维护但保留它现有权限，撤销授权只收敛仍在管理的 Key。
+    await f.sync.removeTarget(KEY_B);
+    await f.sync.flush();
+    assert(!f.readState().targetKeyIds.includes(KEY_B));
+    await f.sync.setProvider('local', false);
+    await f.sync.flush();
+    assert.deepStrictEqual(Object.keys(f.readKeyById(KEY_B).aliases).sort(), ['one', 'two'],
+      '移除后的 Key 不再被同步器清理');
+    assert.strictEqual(f.readKeyById(KEY_ID).off, true, '仍在管理的最后一把 Key 按原规则禁用');
+
+    await f.sync.setProvider('local', true);
+    await f.sync.flush();
+    assert.strictEqual(f.readKeyById(KEY_ID).off, false);
+  } finally { await f.cleanup(); }
+}
+
 async function main() {
   const tests = [
     ['状态与 Key 边界', testStateAndEligibility],
@@ -447,6 +513,7 @@ async function main() {
     ['刷新后模型选择收敛到网关真实列表', testPicksConvergeToVendor],
     ['外部删除跨轮 suppression', testSuppressionAcrossRuns],
     ['caller-key 外部漂移保护', testCallerKeyDrift],
+    ['多目标 Key 各自维护与移除', testMultiTargetKeys],
   ];
   for (const [name, fn] of tests) {
     await fn();

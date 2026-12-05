@@ -16,7 +16,7 @@ const PHASE = { idle: '已同步', syncing: '同步中', partial: '部分完成'
 export default function MagpieAliasSyncCard() {
   const [open, setOpen] = useState(false)
   const [showProviders, setShowProviders] = useState(false)
-  const [selected, setSelected] = useState('')
+  const [pick, setPick] = useState('')
   const [action, setAction] = useState('')
   const toast = useToast()
   const confirm = useConfirm()
@@ -27,7 +27,6 @@ export default function MagpieAliasSyncCard() {
   const { data, error, refresh } = polling
   const running = data?.status?.phase === 'syncing' || data?.status?.pending
   useEffect(() => { setIntervalMs(running ? 1000 : 5000) }, [running])
-  useEffect(() => { setSelected(data?.selectedKeyId || '') }, [data?.selectedKeyId])
 
   const run = async (key, text, fn, success) => {
     if (action) return
@@ -41,15 +40,24 @@ export default function MagpieAliasSyncCard() {
     } finally { setAction('') }
   }
 
-  const chooseKey = async () => {
-    if (!selected || selected === data?.selectedKeyId) return
-    const target = data?.keys?.find((k) => k.id === selected)
+  const addTarget = async (keyId) => {
+    if (!keyId || action) return
+    const target = data?.keys?.find((k) => k.id === keyId)
     if (!target?.eligible) return
-    const accepted = await confirm(`将「${target.name}」设为 aliases 同步目标 Key 吗？\n\n只改变同步目标，不改变隧道当前接受哪些 caller keys。`, {
-      title: '设置 aliases 同步目标', okText: '设置目标 Key',
+    const accepted = await confirm(`把「${target.name}」加入 aliases 同步目标吗？\n\n加入后它会自动获得当前已授权 provider 的模型与裸名 aliases；只改变同步目标，不改变隧道当前接受哪些 caller keys。`, {
+      title: '添加同步目标 Key', okText: '添加目标',
     })
     if (!accepted) return
-    await run('key', '正在设置同步目标 Key…', () => api.magpieAliasAction('select-key', { keyId: selected }), '目标 Key 已设置')
+    await run('target-add', '正在添加同步目标…', () => api.magpieAliasAction('target-add', { keyId }), '目标 Key 已添加')
+    setPick('')
+  }
+
+  const removeTarget = async (target) => {
+    const accepted = await confirm(`把「${target.name || target.id}」移出同步目标吗？\n\n停止维护后不会删除它现有的 Models/Aliases；如果它曾被同步器禁用，会自动重新启用。`, {
+      title: '移除同步目标 Key', okText: '移除', danger: true,
+    })
+    if (!accepted) return
+    await run(`target:${target.id}`, '正在移除同步目标…', () => api.magpieAliasAction('target-remove', { keyId: target.id }), '目标 Key 已移除')
   }
 
   const setProvider = async (provider, authorized) => {
@@ -64,13 +72,19 @@ export default function MagpieAliasSyncCard() {
       authorized ? '授权已下发，正在同步模型' : '撤销已下发，正在收敛权限')
   }
 
+  const targets = data?.targets || []
   const aliases = data?.usage?.aliases || { used: 0, limit: 200 }
   const models = data?.usage?.models || { used: 0, limit: 500 }
   const conflicts = data?.conflicts || []
   const phase = running ? '同步中' : (PHASE[data?.status?.phase] || '待同步')
+  const targetLabel = !targets.length ? '未添加目标 Key'
+    : targets.length === 1 ? (targets[0].name || targets[0].id) : `${targets.length} 个目标 Key`
+  const usageLabel = targets.length > 1
+    ? `${aliases.used} aliases（合计）`
+    : `${aliases.used}/${aliases.limit} aliases`
   const summary = data
-    ? `${data.selectedKeyName || '未选择目标 Key'} · ${data.authorizedCount || 0} 个 provider · ${aliases.used}/${aliases.limit} aliases · ${conflicts.length} 个待处理`
-    : '选择目标 Key，逐 provider 授权并自动维护裸模型名'
+    ? `${targetLabel} · ${data.authorizedCount || 0} 个 provider · ${usageLabel} · ${conflicts.length} 个待处理`
+    : '添加目标 Key，逐 provider 授权并自动维护裸模型名'
 
   return (
     <section className="card alias-sync-card">
@@ -89,33 +103,50 @@ export default function MagpieAliasSyncCard() {
         {(error || data?.stateError || data?.lastError) && <div className="plugin-manager-error" role="alert">
           {error?.message || data?.stateError || data?.lastError}
         </div>}
+        <div className="alias-sync-targets">
+          {targets.map((target) => <div className="alias-sync-target" key={target.id}>
+            <div className="alias-sync-target-info">
+              <b>{target.name || target.id}</b>
+              <span className="sub mono">{target.id}</span>
+              <span className="sub">
+                {target.disabledBySync ? '已被同步器禁用' : (target.eligible ? '同步中' : `不可用：${target.reason}`)}
+                {' · '}Aliases {target.aliases.used}/{target.aliases.limit}（托管 {target.aliases.managed}）
+                {' · '}Models {target.models.used}/{target.models.limit}（托管 {target.models.managed}）
+                {' · '}最近成功 {fmtDateTime(target.lastSuccessAt)}
+              </span>
+              {target.lastError && <span className="alias-provider-error">{target.lastError}</span>}
+            </div>
+            <button className="btn ghost" disabled={!!action || running} onClick={() => removeTarget(target)}>移除</button>
+          </div>)}
+          {!targets.length && <div className="sub">尚未添加目标 Key。未添加时不会写入任何 Gateway Key 权限。</div>}
+        </div>
         <div className="alias-sync-key-row">
-          <label className="field" htmlFor="alias-key">同步目标 Gateway Key
-            <select className="input" id="alias-key" value={selected} disabled={!!action || running} onChange={(e) => setSelected(e.target.value)}>
+          <label className="field" htmlFor="alias-target">添加目标 Gateway Key
+            <select className="input" id="alias-target" value={pick} disabled={!!action || running} onChange={(e) => setPick(e.target.value)}>
               <option value="">请选择（不会自动使用第一把）</option>
-              {(data?.keys || []).map((key) => <option key={key.id} value={key.id} disabled={!key.eligible}>
+              {(data?.keys || []).filter((key) => !key.isTarget).map((key) => <option key={key.id} value={key.id} disabled={!key.eligible}>
                 {key.name}{key.eligible ? '' : `（${key.reason}）`}
               </option>)}
             </select>
           </label>
-          <button className="btn" disabled={!!action || running || !selected || selected === data?.selectedKeyId} onClick={chooseKey}>设置目标 Key</button>
+          <button className="btn" disabled={!!action || running || !pick} onClick={() => addTarget(pick)}>添加目标</button>
         </div>
         {!(data?.keys || []).length && <div className="sub">没有可用 Key，请先在 magpie 控制台的 Gateway keys 中创建。</div>}
         <div className="alias-sync-actions">
-          <button className="btn primary" disabled={!!action || !data?.selectedKeyId} onClick={() => setShowProviders(true)}>管理 provider 授权</button>
-          <button className="btn" disabled={!!action || running || !data?.selectedKeyId}
+          <button className="btn primary" disabled={!!action || !targets.length} onClick={() => setShowProviders(true)}>管理 provider 授权</button>
+          <button className="btn" disabled={!!action || running || !targets.length}
             onClick={() => run('sync', '正在下发模型与 aliases 同步…', () => api.magpieAliasAction('sync'), '同步已下发')}>立即同步</button>
           <button className="btn ghost" disabled={!!action} onClick={refresh}>刷新状态</button>
         </div>
         <div className="alias-sync-usage">
-          <span>Aliases <b>{aliases.used}</b> / {aliases.limit}（托管 {aliases.managed || 0}）</span>
-          <span>Models <b>{models.used}</b> / {models.limit}（托管 {models.managed || 0}）</span>
+          <span>Aliases 合计 <b>{aliases.used}</b>（托管 {aliases.managed || 0}）</span>
+          <span>Models 合计 <b>{models.used}</b>（托管 {models.managed || 0}）</span>
           <span>最近成功 {fmtDateTime(data?.lastSuccessAt)}</span>
         </div>
         {!!conflicts.length && <div className="alias-sync-conflicts">
           <b>待处理冲突（不会静默选择第一家）</b>
-          {conflicts.slice(0, 6).map((item, index) => <div className="alias-sync-conflict" key={`${item.code}-${item.model || index}`}>
-            <span>{item.message}</span>
+          {conflicts.slice(0, 6).map((item, index) => <div className="alias-sync-conflict" key={`${item.keyId || ''}-${item.code}-${item.model || index}`}>
+            <span>{item.keyName ? `[${item.keyName}] ` : ''}{item.message}</span>
             {(item.providerIds || item.groupId) && <span className="sub mono">{[item.groupId, ...(item.providerIds || [])].filter(Boolean).join(' · ')}</span>}
           </div>)}
           <div className="sub">同名模型请在 Hub「模型优先级」准备仅含已授权成员的静态路由组。</div>
@@ -141,7 +172,7 @@ export default function MagpieAliasSyncCard() {
                 {provider.error && <span className="alias-provider-error">最近刷新失败：{provider.error}</span>}
               </div>
               <label className={`plugin-toggle ${provider.authorized ? '' : 'off'}`}>
-                <input type="checkbox" checked={!!provider.authorized} disabled={!!action || !data?.selectedKeyId}
+                <input type="checkbox" checked={!!provider.authorized} disabled={!!action || !targets.length}
                   onChange={(e) => setProvider(provider, e.target.checked)} />
                 {provider.authorized ? '已授权' : '未授权'}
               </label>

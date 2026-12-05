@@ -624,9 +624,9 @@ Hub 管理视图使用 `RoutingGroups.manageable()` 返回全部自定义组和�
 
 ### 13.8 通用 aliases 自动同步与灵犀硬冷却（2026-11-16 补充）
 
-`magpie-alias-sync.js` 以 magpie 原生 providers/groups/caller-keys 为唯一边界，覆盖四家自建、本地 custom 和社区/内置插件 provider，不逐插件编写适配器，也不改 `public-api-gateway` 的透明转发与鉴权范围。外网页的默认折叠卡片只选择“aliases 同步目标 Key”，不默认第一把、不自动创建 Key；provider 首次必须逐个明确授权，之后自动跟随启用模型。前端只能提交 `select-key/provider-set/sync`，不能提交 Models、Aliases、target、members 或通配符。
+`magpie-alias-sync.js` 以 magpie 原生 providers/groups/caller-keys 为唯一边界，覆盖四家自建、本地 custom 和社区/内置插件 provider，不逐插件编写适配器，也不改 `public-api-gateway` 的透明转发与鉴权范围。外网页的默认折叠卡片维护“aliases 同步目标 Key 列表”，可同时添加多把 Key；它们共享同一套 provider 授权，各自保存 Models/Aliases 与托管账本。不默认第一把、不自动创建 Key；provider 首次必须逐个明确授权，之后自动跟随启用模型。前端只能提交 `target-add/target-remove/select-key/provider-set/sync`，不能提交 Models、Aliases、target、members 或通配符。
 
-`alias-sync.json` 只保存目标 Key ID、授权 provider、上次实际托管项、模型缓存、pendingWrite、suppression 和冲突，不保存任何 secret。状态文件损坏时禁止写入；caller-keys 只读安全字段，写操作使用原生 `models-key/aliases-key/off-key/on-key`，不直接修改 `caller-keys.json`。Models 与 Aliases 分步写入并回读，实际进度只合并到磁盘最新状态，singleflight + revision 保证写入途中撤销不会复活旧授权；select-key/provider-set 另有独立 mutation queue，等待 provider 快照后重新读取状态再修改。pendingWrite 只在回读值与待写值一致时补记托管进度，缺失项允许重试。外部删除以带 provider 归属的 suppression 持久化，后续 reconciliation 不得加回，只有重新明确授权该 provider 才解除。模型刷新后重新读取目标 Key，每次全量写前再比较 Models/Aliases 快照，发现外部漂移就放弃本轮，不能把旧计划覆盖到用户新配置上。
+`alias-sync.json`（version 2）只保存目标 Key ID 列表、共享的授权 provider、每把 Key 的实际托管项/模型缓存/pendingWrite/suppression/冲突，不保存任何 secret；version 1 的单目标状态读取时自动迁移，托管项归入原目标 Key，缺少目标 Key 却有托管项时拒绝自动重置。状态文件损坏时禁止写入；caller-keys 只读安全字段，写操作使用原生 `models-key/aliases-key/off-key/on-key`，不直接修改 `caller-keys.json`。Models 与 Aliases 分步写入并回读，实际进度只合并到磁盘最新状态，singleflight + revision 保证写入途中撤销不会复活旧授权；目标增删/select-key/provider-set 共用独立 mutation queue，等待 provider 快照后重新读取状态再修改。pendingWrite 只在回读值与待写值一致时补记托管进度，缺失项允许重试。外部删除以带 provider 归属的 suppression 持久化，后续 reconciliation 不得加回，只有重新明确授权该 provider 才解除。模型刷新后重新读取每把目标 Key，每次全量写前再比较 Models/Aliases 快照，发现外部漂移就放弃该 Key 本轮写入，不能把旧计划覆盖到用户新配置上；单个 Key 的写入或致命冲突不阻断其他目标，全部尝试后再把第一个错误抛给调用方。新增目标以空账本接管已授权的 direct aliases、精确模型和 `provider/*`；移除目标只删除账本、保留现有权限，仅还原同步器自己禁用的 Key。
 
 四家自建 provider 的模型刷新与本机 Gateway 目录、外网 aliases 授权**完全解耦**：壳启动、平台恢复健康以及 10 分钟周期都会调用原生 `provider/models`，因此本地 `127.0.0.1:17899` 的 Gateway 页面同样能看到上游新增模型（如 `kimi-k3.1-pro`）。仅刷新模型不写 caller-key；未注册的 provider 跳过，不算刷新失败；控制台不可用时保留缓存。
 

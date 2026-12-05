@@ -2,10 +2,88 @@
 // 只使用隔离的本机内核桩，不连接或启停用户的服务。
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { EventEmitter } = require('node:events');
+const { createRequire } = require('node:module');
 const { PluginPanel, RoutingGroups } = require('../src/magpie-adapter');
 const { ApiServer } = require('../src/api-server');
 
+async function testPluginCatalog() {
+  const file = path.resolve(__dirname, '../src/magpie-adapter.js');
+  const realRequire = createRequire(file);
+  const source = fs.readFileSync(file, 'utf8');
+  const registry = JSON.stringify({ plugins: [{ package: '@test/auth', providers: ['test'] }] });
+  const localFile = path.resolve(path.dirname(file), '../../upstream/magpie-plugins/registry.json');
+  const fakeFs = {
+    existsSync: (candidate) => candidate === localFile,
+    readFileSync: (candidate) => {
+      if (candidate === localFile) return registry;
+      throw new Error('隔离测试无用户配置');
+    },
+  };
+  for (const mode of ['ok', 'truncated', 'response-error', 'http-error', 'invalid-json', 'pending-connect', 'slow-body']) {
+    const requests = [];
+    let timerCount = 0;
+    let timerClears = 0;
+    const timers = new Map();
+    const get = (_, __, onResponse) => {
+      const request = new EventEmitter();
+      requests.push(request);
+      request.destroy = () => { request.destroyed = true; };
+      if (mode !== 'pending-connect') setImmediate(() => {
+        const response = new EventEmitter();
+        response.statusCode = mode === 'http-error' ? 503 : 200;
+        response.resume = () => {};
+        onResponse(response);
+        response.emit('data', mode === 'invalid-json' ? 'not-json' : registry);
+        if (mode === 'truncated') response.emit('aborted');
+        else if (mode === 'response-error') response.emit('error', new Error('响应中断'));
+        else if (mode !== 'slow-body') response.emit('end');
+      });
+      return request;
+    };
+    const loaded = { exports: {} };
+    const context = {
+      __dirname: path.dirname(file), module: loaded, exports: loaded.exports,
+      require: (id) => id === 'fs' ? fakeFs : ['https', 'http'].includes(id) ? { get } : realRequire(id),
+      process, Buffer, URL, console,
+      setTimeout: (callback, ms) => {
+        timerCount++;
+        const timer = setTimeout(() => { timers.delete(timer); callback(); }, Math.min(ms, 50));
+        timers.set(timer, true);
+        return timer;
+      },
+      clearTimeout: (timer) => { timerClears++; timers.delete(timer); clearTimeout(timer); },
+    };
+    vm.runInNewContext(source, context, { filename: file });
+    let watchdog;
+    try {
+      const result = await Promise.race([
+        loaded.exports.listPluginCatalog({ force: true }),
+        new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error(`${mode}: 目录请求未结束`)), 250); }),
+      ]);
+      assert.equal(result.source, mode === 'ok' ? 'remote' : 'local', `${mode}: 失败时必须进入本地目录兜底`);
+      assert.equal(result.plugins[0].package, '@test/auth');
+      if (mode === 'ok') {
+        assert.ok(timerCount > 0, '完整请求必须配置总截止时间');
+        assert.ok(timerClears > 0, '成功后必须清除截止时间');
+        assert.ok(!requests[0].destroyed, '成功请求不应被销毁');
+      }
+      if (['pending-connect', 'slow-body'].includes(mode)) {
+        assert.equal(requests[0].destroyed, true, '总截止时间必须销毁悬挂请求');
+      }
+      console.log(`PASS 插件目录 ${mode}`);
+    } finally {
+      clearTimeout(watchdog);
+      for (const timer of timers.keys()) clearTimeout(timer);
+    }
+  }
+}
+
 async function main() {
+  await testPluginCatalog();
   const pkg = '@test/auth';
   const spec = pkg + '@latest';
   const calls = [];

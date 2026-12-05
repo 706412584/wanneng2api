@@ -81,10 +81,7 @@ function rebuildTrayMenu({ manager, store, showMainWindow, appQuit, trayRef }) {
     { type: 'separator' },
     {
       label: '退出（反序停止全部平台）',
-      click: async () => {
-        try { await manager.stopAll(); } catch (_e) { /* ignore */ }
-        appQuit();
-      },
+      click: () => appQuit(),
     },
   );
 

@@ -342,7 +342,12 @@ class ApiServer {
       this.aliasStatusListener = null;
     }
     if (this.aliasSync) await this.aliasSync.close();
-    if (this.server) await new Promise((r) => this.server.close(r));
+    if (this.server) {
+      const closed = new Promise((resolve) => this.server.close(resolve));
+      // SSE 和尚未完成的请求不会自行结束，必须在停止接收连接后主动断开。
+      this.server.closeAllConnections();
+      await closed;
+    }
   }
 
   async _handler(req, res) {
@@ -458,6 +463,8 @@ class ApiServer {
         const action = body && body.action;
         const allowed = {
           'select-key': ['action', 'keyId'],
+          'target-add': ['action', 'keyId'],
+          'target-remove': ['action', 'keyId'],
           'provider-set': ['action', 'providerId', 'authorized'],
           sync: ['action'],
         }[action];
@@ -469,6 +476,14 @@ class ApiServer {
         }
         if (action === 'select-key') {
           const result = await this.aliasSync.selectKey(body.keyId);
+          return { ...result, __code: 202 };
+        }
+        if (action === 'target-add') {
+          const result = await this.aliasSync.addTarget(body.keyId);
+          return { ...result, __code: 202 };
+        }
+        if (action === 'target-remove') {
+          const result = await this.aliasSync.removeTarget(body.keyId);
           return { ...result, __code: 202 };
         }
         if (action === 'provider-set') {

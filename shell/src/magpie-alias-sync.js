@@ -42,18 +42,27 @@ const refParts = (ref) => {
 };
 const conflict = (code, message, extra = {}, fatal = false) => ({ code, message, fatal, ...extra });
 
-function defaultState() {
+function defaultKeyLedger() {
   return {
-    version: 1,
-    selectedKeyId: '',
-    authorizedProviderIds: [],
     adoptedProviderIds: [],
     managed: { models: [], aliases: {}, groups: {} },
-    providers: {},
     disabledBySync: false,
     pendingWrite: null,
     suppressedModels: {},
     suppressedAliases: {},
+    conflicts: [],
+    lastError: '',
+    lastSuccessAt: 0,
+  };
+}
+
+function defaultState() {
+  return {
+    version: 2,
+    targetKeyIds: [],
+    authorizedProviderIds: [],
+    providers: {},
+    keys: {},
     conflicts: [],
     lastSuccessAt: 0,
     lastError: '',
@@ -67,6 +76,84 @@ function cleanSuppressions(value) {
       target: item.target,
       providerIds: Array.isArray(item.providerIds) ? item.providerIds.filter((x) => typeof x === 'string') : [],
     }]));
+}
+
+function cleanStrings(value) {
+  return Array.isArray(value) ? unique(value.filter((x) => typeof x === 'string')) : [];
+}
+
+function cleanManaged(value) {
+  return {
+    models: cleanStrings(value && value.models),
+    aliases: value && typeof value.aliases === 'object' && !Array.isArray(value.aliases)
+      ? Object.fromEntries(Object.entries(value.aliases).filter(([name, target]) => name && typeof target === 'string'))
+      : {},
+    groups: value && typeof value.groups === 'object' && !Array.isArray(value.groups) ? value.groups : {},
+  };
+}
+
+function cleanPending(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return {
+    managedModels: Array.isArray(value.managedModels) ? value.managedModels.filter((x) => typeof x === 'string') : [],
+    managedAliases: value.managedAliases && typeof value.managedAliases === 'object'
+      && !Array.isArray(value.managedAliases) ? value.managedAliases : {},
+    groups: value.groups && typeof value.groups === 'object' ? value.groups : {},
+  };
+}
+
+function cleanConflicts(value) {
+  return Array.isArray(value) ? value.filter((c) => c && typeof c.code === 'string') : [];
+}
+
+/** 每把目标 Key 的托管账本；目标列表之外的账本在读取时丢弃。 */
+function normalizeLedger(value) {
+  const base = defaultKeyLedger();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return base;
+  return {
+    ...base,
+    adoptedProviderIds: cleanStrings(value.adoptedProviderIds),
+    managed: cleanManaged(value.managed),
+    disabledBySync: !!value.disabledBySync,
+    pendingWrite: cleanPending(value.pendingWrite),
+    suppressedModels: cleanSuppressions(value.suppressedModels),
+    suppressedAliases: cleanSuppressions(value.suppressedAliases),
+    conflicts: cleanConflicts(value.conflicts),
+    lastError: typeof value.lastError === 'string' ? value.lastError : '',
+    lastSuccessAt: Number.isFinite(value.lastSuccessAt) ? value.lastSuccessAt : 0,
+  };
+}
+
+function migrateV1(data) {
+  if (!Array.isArray(data.authorizedProviderIds) || !data.managed
+    || !data.providers || typeof data.providers !== 'object' || Array.isArray(data.providers)) {
+    throw new Error('aliases 同步状态结构不兼容，未自动重置');
+  }
+  const keyId = typeof data.selectedKeyId === 'string' ? data.selectedKeyId : '';
+  const legacy = normalizeLedger({
+    adoptedProviderIds: data.adoptedProviderIds,
+    managed: data.managed,
+    disabledBySync: data.disabledBySync,
+    pendingWrite: data.pendingWrite,
+    suppressedModels: data.suppressedModels,
+    suppressedAliases: data.suppressedAliases,
+    conflicts: data.conflicts,
+    lastError: data.lastError,
+    lastSuccessAt: data.lastSuccessAt,
+  });
+  const hadWork = legacy.managed.models.length || Object.keys(legacy.managed.aliases).length
+    || legacy.disabledBySync || legacy.pendingWrite;
+  // 没有目标 Key 却存在托管项：不猜归属，也不静默丢弃。
+  if (!keyId && hadWork) throw new Error('aliases 同步状态缺少目标 Key，未自动重置');
+  return {
+    ...defaultState(),
+    targetKeyIds: keyId ? [keyId] : [],
+    authorizedProviderIds: cleanStrings(data.authorizedProviderIds),
+    providers: data.providers,
+    keys: keyId ? { [keyId]: legacy } : {},
+    lastSuccessAt: legacy.lastSuccessAt,
+    lastError: legacy.lastError,
+  };
 }
 
 function suppressionProviders(state, target) {
@@ -97,35 +184,26 @@ class AliasStateStore {
     let data;
     try { data = JSON.parse(raw); }
     catch { throw new Error('aliases 同步状态已损坏，未自动重置'); }
-    if (!data || data.version !== 1 || !Array.isArray(data.authorizedProviderIds)
-      || !Array.isArray(data.adoptedProviderIds) || !data.managed
-      || !Array.isArray(data.managed.models) || !data.managed.aliases
-      || typeof data.managed.aliases !== 'object' || Array.isArray(data.managed.aliases)
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('aliases 同步状态结构不兼容，未自动重置');
+    }
+    if (data.version === 1) return migrateV1(data);
+    if (data.version !== 2 || !Array.isArray(data.targetKeyIds) || !Array.isArray(data.authorizedProviderIds)
       || !data.providers || typeof data.providers !== 'object' || Array.isArray(data.providers)) {
       throw new Error('aliases 同步状态结构不兼容，未自动重置');
     }
+    const targetKeyIds = cleanStrings(data.targetKeyIds);
+    const keys = {};
+    for (const id of targetKeyIds) keys[id] = normalizeLedger(data.keys && data.keys[id]);
     return {
-      ...defaultState(), ...data,
-      selectedKeyId: typeof data.selectedKeyId === 'string' ? data.selectedKeyId : '',
-      authorizedProviderIds: unique(data.authorizedProviderIds.filter((x) => typeof x === 'string')),
-      adoptedProviderIds: unique(data.adoptedProviderIds.filter((x) => typeof x === 'string')),
-      disabledBySync: !!data.disabledBySync,
-      pendingWrite: data.pendingWrite && typeof data.pendingWrite === 'object' && !Array.isArray(data.pendingWrite) ? {
-        managedModels: Array.isArray(data.pendingWrite.managedModels)
-          ? data.pendingWrite.managedModels.filter((x) => typeof x === 'string') : [],
-        managedAliases: data.pendingWrite.managedAliases && typeof data.pendingWrite.managedAliases === 'object'
-          && !Array.isArray(data.pendingWrite.managedAliases) ? data.pendingWrite.managedAliases : {},
-        groups: data.pendingWrite.groups && typeof data.pendingWrite.groups === 'object' ? data.pendingWrite.groups : {},
-      } : null,
-      suppressedModels: cleanSuppressions(data.suppressedModels),
-      suppressedAliases: cleanSuppressions(data.suppressedAliases),
-      conflicts: Array.isArray(data.conflicts) ? data.conflicts.filter((c) => c && typeof c.code === 'string') : [],
-      managed: {
-        models: unique(data.managed.models.filter((x) => typeof x === 'string')),
-        aliases: Object.fromEntries(Object.entries(data.managed.aliases)
-          .filter(([name, target]) => name && typeof target === 'string')),
-        groups: data.managed.groups && typeof data.managed.groups === 'object' ? data.managed.groups : {},
-      },
+      ...defaultState(),
+      targetKeyIds,
+      authorizedProviderIds: cleanStrings(data.authorizedProviderIds),
+      providers: data.providers,
+      keys,
+      conflicts: cleanConflicts(data.conflicts),
+      lastSuccessAt: Number.isFinite(data.lastSuccessAt) ? data.lastSuccessAt : 0,
+      lastError: typeof data.lastError === 'string' ? data.lastError : '',
     };
   }
 
@@ -520,16 +598,31 @@ class MagpieAliasSync {
     this._checkRevision(revision);
   }
 
-  _selected(state, keys) {
-    const key = keys.find((k) => k.id === state.selectedKeyId);
-    const eligibility = keyEligibility({ ...key, offBySync: state.disabledBySync }, { allowSyncOff: true });
-    if (!eligibility.eligible) throw new Error(eligibility.reason);
-    return key;
+  _ledger(state, keyId) {
+    if (!state.keys[keyId]) state.keys[keyId] = defaultKeyLedger();
+    return state.keys[keyId];
   }
 
-  _assertKeyUnchanged(state, expected) {
-    const current = this._selected(state, readCallerKeys(this.callerKeysFile));
-    if (!sameSet(current.models, expected.models) || !sameAliases(current.aliases, expected.aliases)) {
+  _ledgerHasWork(ledger) {
+    return !!(ledger && (ledger.managed.models.length || Object.keys(ledger.managed.aliases).length
+      || ledger.disabledBySync || ledger.pendingWrite));
+  }
+
+  /** 至少一把目标 Key 可用；没有目标时允许先记录 provider 授权。 */
+  _assertTargetsUsable(state) {
+    if (!state.targetKeyIds.length) return;
+    const keys = readCallerKeys(this.callerKeysFile);
+    const check = (id) => {
+      const ledger = state.keys[id];
+      return keyEligibility({ ...keys.find((k) => k.id === id), offBySync: ledger && ledger.disabledBySync }, { allowSyncOff: true });
+    };
+    if (state.targetKeyIds.some((id) => check(id).eligible)) return;
+    throw new Error(check(state.targetKeyIds[0]).reason || '没有可用的目标 Key');
+  }
+
+  _assertKeyUnchanged(expected) {
+    const current = readCallerKeys(this.callerKeysFile).find((k) => k.id === expected.id);
+    if (!current || !sameSet(current.models, expected.models) || !sameAliases(current.aliases, expected.aliases)) {
       const error = new Error('目标 Key 在同步期间被外部修改，本轮放弃写入并等待重新规划');
       error.code = 'EXTERNAL_KEY_DRIFT';
       throw error;
@@ -545,31 +638,78 @@ class MagpieAliasSync {
 
   selectKey(keyId) { return this._mutation(() => this._selectKey(keyId)); }
 
-  async _selectKey(keyId) {
-    if (this.closed) throw new Error('aliases 同步已关闭');
+  addTarget(keyId) { return this._mutation(() => this._addTarget(keyId)); }
+
+  removeTarget(keyId) { return this._mutation(() => this._removeTarget(keyId)); }
+
+  _validateTargetId(keyId) {
     if (typeof keyId !== 'string' || !/^[a-z0-9]{8,64}$/i.test(keyId)) throw new Error('Gateway Key 标识无效');
-    if (this.inflight || this.pending) throw new Error('同步进行中，完成后再切换目标 Key');
-    const state = this.stateStore.read();
-    if (state.selectedKeyId !== keyId && (state.managed.models.length || Object.keys(state.managed.aliases).length
-      || state.disabledBySync || state.pendingWrite)) {
-      throw new Error('当前 Key 仍有同步器托管项，请先撤销全部 provider 授权');
-    }
-    const key = readCallerKeys(this.callerKeysFile).find((k) => k.id === keyId);
-    const eligibility = keyEligibility(key);
-    if (!eligibility.eligible) throw new Error(eligibility.reason);
-    state.selectedKeyId = keyId;
-    state.adoptedProviderIds = [];
-    state.suppressedModels = {};
-    state.suppressedAliases = {};
-    state.disabledBySync = false;
-    state.conflicts = [];
-    state.lastError = '';
+  }
+
+  _commitTargets(state, reason) {
     this.stateStore.write(state);
     this.revision++;
     clearTimeout(this.timer);
     this.timer = null;
-    // 选择 Key 本身不刷新、不授权，也绝不在尚未授权 provider 时禁用 Key。
-    return { ok: true, selectedKeyId: keyId };
+    // 增删目标本身不刷新、不授权，也绝不在尚未授权 provider 时禁用 Key。
+    if (!this.started) return { ok: true, revision: this.revision, status: this.runtime.phase };
+    return this.request(reason);
+  }
+
+  /** 兼容旧接口：把目标收敛为单把 Key。 */
+  async _selectKey(keyId) {
+    if (this.closed) throw new Error('aliases 同步已关闭');
+    this._validateTargetId(keyId);
+    if (this.inflight || this.pending) throw new Error('同步进行中，完成后再切换目标 Key');
+    const state = this.stateStore.read();
+    const sole = state.targetKeyIds.length === 1 && state.targetKeyIds[0] === keyId;
+    if (!sole && state.targetKeyIds.some((id) => this._ledgerHasWork(this._ledger(state, id)))) {
+      throw new Error('当前 Key 仍有同步器托管项，请先撤销全部 provider 授权');
+    }
+    const key = readCallerKeys(this.callerKeysFile).find((k) => k.id === keyId);
+    const ledger = state.keys[keyId];
+    const eligibility = keyEligibility({ ...key, offBySync: ledger && ledger.disabledBySync }, { allowSyncOff: true });
+    if (!eligibility.eligible) throw new Error(eligibility.reason);
+    state.targetKeyIds = [keyId];
+    state.keys = { [keyId]: ledger || defaultKeyLedger() };
+    state.conflicts = [];
+    state.lastError = '';
+    return { ...this._commitTargets(state, 'target-selected'), selectedKeyId: keyId };
+  }
+
+  async _addTarget(keyId) {
+    if (this.closed) throw new Error('aliases 同步已关闭');
+    this._validateTargetId(keyId);
+    if (this.inflight || this.pending) throw new Error('同步进行中，完成后再修改目标 Key');
+    const state = this.stateStore.read();
+    if (state.targetKeyIds.includes(keyId)) return { ok: true, targetKeyIds: state.targetKeyIds };
+    const key = readCallerKeys(this.callerKeysFile).find((k) => k.id === keyId);
+    const eligibility = keyEligibility(key);
+    if (!eligibility.eligible) throw new Error(eligibility.reason);
+    state.targetKeyIds = [...state.targetKeyIds, keyId];
+    state.keys[keyId] = defaultKeyLedger();
+    state.lastError = '';
+    return { ...this._commitTargets(state, 'target-added'), targetKeyIds: state.targetKeyIds };
+  }
+
+  async _removeTarget(keyId) {
+    if (this.closed) throw new Error('aliases 同步已关闭');
+    this._validateTargetId(keyId);
+    if (this.inflight || this.pending) throw new Error('同步进行中，完成后再修改目标 Key');
+    const state = this.stateStore.read();
+    if (!state.targetKeyIds.includes(keyId)) return { ok: true, targetKeyIds: state.targetKeyIds };
+    const ledger = state.keys[keyId];
+    state.targetKeyIds = state.targetKeyIds.filter((id) => id !== keyId);
+    delete state.keys[keyId];
+    // 停管不清理现有权限；仅把同步器自己禁用的 Key 还原。
+    if (ledger && ledger.disabledBySync) {
+      try { await this.panel.callerKey('on-key', keyId); }
+      catch (e) {
+        this.stateStore.write(state);
+        throw new Error(`已移除目标 Key，但重新启用失败：${e.message}`);
+      }
+    }
+    return { ...this._commitTargets(state, 'target-removed'), targetKeyIds: state.targetKeyIds };
   }
 
   setProvider(providerId, authorized) { return this._mutation(() => this._setProvider(providerId, authorized)); }
@@ -579,11 +719,11 @@ class MagpieAliasSync {
     if (typeof providerId !== 'string' || !/^[a-z0-9][a-z0-9-]*$/i.test(providerId)) throw new Error('provider 标识无效');
     if (typeof authorized !== 'boolean') throw new Error('provider 授权状态无效');
     const initial = this.stateStore.read();
-    this._selected(initial, readCallerKeys(this.callerKeysFile));
+    this._assertTargetsUsable(initial);
     const providers = await this._providers();
     // 后台同步可能在上一步等待期间推进托管账本；修改授权前必须基于最新状态。
     const state = this.stateStore.read();
-    this._selected(state, readCallerKeys(this.callerKeysFile));
+    this._assertTargetsUsable(state);
     if (!providers.some((p) => p.id === providerId)) throw new Error('provider 不存在');
     const ids = new Set(state.authorizedProviderIds);
     if (authorized) {
@@ -591,8 +731,10 @@ class MagpieAliasSync {
       // 明确重新授权才解除该 provider 的外部删除 suppression；周期同步不会自动抢回。
       const clear = (items) => Object.fromEntries(Object.entries(items || {})
         .filter(([, item]) => !(item.providerIds || []).includes(providerId)));
-      state.suppressedModels = clear(state.suppressedModels);
-      state.suppressedAliases = clear(state.suppressedAliases);
+      for (const ledger of Object.values(state.keys)) {
+        ledger.suppressedModels = clear(ledger.suppressedModels);
+        ledger.suppressedAliases = clear(ledger.suppressedAliases);
+      }
     } else ids.delete(providerId);
     state.authorizedProviderIds = [...ids].sort();
     state.lastError = '';
@@ -754,6 +896,67 @@ class MagpieAliasSync {
     }
   }
 
+  _progressLedger(revision, state, keyId, apply) {
+    this._progress(revision, state, (target) => {
+      // 代次变化时目标可能已被移除：不要给非目标 Key 重建孤儿账本。
+      if (!target.targetKeyIds.includes(keyId)) return;
+      apply(this._ledger(target, keyId));
+    });
+  }
+
+  async _applyTarget(revision, state, key, ledger, merged) {
+    const hasManagedWork = state.authorizedProviderIds.length || ledger.managed.models.length
+      || Object.keys(ledger.managed.aliases).length || ledger.disabledBySync;
+    const hadManaged = ledger.managed.models.length || Object.keys(ledger.managed.aliases).length || ledger.disabledBySync;
+    if (!hasManagedWork) return;
+    if (!merged.managedModels.length && !merged.preservedModelCount
+      && !merged.preservedAliasCount && !key.accounts.length && hadManaged) {
+      // Models 空列表可能是不限制。最后撤销只禁用，不把旧 Models/Aliases 写成空。
+      if (!key.off) {
+        this._checkRevision(revision);
+        this._assertKeyUnchanged(key);
+        await this.panel.callerKey('off-key', key.id);
+        this._progressLedger(revision, state, key.id, (l) => { l.disabledBySync = true; l.pendingWrite = null; });
+      }
+      return;
+    }
+    if (!merged.models.length) throw new Error('仍有手工 aliases 或 Accounts 限制，不能安全收敛为空；请使用专用 Key 或先在 magpie 处理');
+    this._checkRevision(revision);
+    if (!sameSet(key.models, merged.models)) {
+      this._assertKeyUnchanged(key);
+      ledger.pendingWrite = { managedModels: merged.managedModels, managedAliases: {}, groups: merged.groupSnapshots };
+      this.stateStore.write(state);
+      await this.panel.callerKey('models-key', key.id, { models: merged.models });
+      const verified = readCallerKeys(this.callerKeysFile).find((k) => k.id === key.id);
+      if (!verified || !sameSet(verified.models, merged.models)) throw new Error('Models 写入后回读不一致');
+      this._progressLedger(revision, state, key.id, (l) => {
+        l.managed.models = merged.managedModels;
+        l.managed.groups = merged.groupSnapshots;
+        l.pendingWrite = null;
+      });
+    }
+    const currentAliases = this._assertKeyUnchanged({ ...key, models: merged.models }).aliases;
+    if (!sameAliases(currentAliases, merged.aliases)) {
+      ledger.pendingWrite = { managedModels: merged.managedModels, managedAliases: merged.managedAliases, groups: merged.groupSnapshots };
+      this.stateStore.write(state);
+      await this.panel.callerKey('aliases-key', key.id, { aliases: merged.aliases });
+      const verified = readCallerKeys(this.callerKeysFile).find((k) => k.id === key.id);
+      if (!verified || !sameAliases(verified.aliases, merged.aliases)) throw new Error('Aliases 写入后回读不一致');
+    }
+    this._progressLedger(revision, state, key.id, (l) => {
+      l.managed.models = merged.managedModels;
+      l.managed.aliases = merged.managedAliases;
+      l.managed.groups = merged.groupSnapshots;
+      l.adoptedProviderIds = [...state.authorizedProviderIds];
+      l.pendingWrite = null;
+    });
+    if (key.off && ledger.disabledBySync) {
+      this._assertKeyUnchanged({ ...key, models: merged.models, aliases: merged.aliases });
+      await this.panel.callerKey('on-key', key.id);
+      this._progressLedger(revision, state, key.id, (l) => { l.disabledBySync = false; l.pendingWrite = null; });
+    }
+  }
+
   async _execute(revision, { reason, refresh }) {
     this.runtime.phase = 'syncing';
     this.runtime.lastStartedAt = Date.now();
@@ -761,97 +964,83 @@ class MagpieAliasSync {
     let state;
     try {
       state = this.stateStore.read();
-      const keys = readCallerKeys(this.callerKeysFile);
       const credentials = await this._syncCredentials(state);
       const credentialConflicts = Object.entries(credentials).filter(([, r]) => r && r.ok === false)
         .map(([providerId, r]) => conflict('credential-sync', `${providerId}：${r.message}`, { providerIds: [providerId] }));
       // 先同步四家自建 provider 的模型目录：与本机 Gateway 页面、aliases 授权都无关。
       const owned = await this._refreshOwnedModels(state, refresh);
       this._checkRevision(revision);
-      if (!state.selectedKeyId || !state.authorizedProviderIds.length
-        && !state.managed.models.length && !Object.keys(state.managed.aliases).length && !state.disabledBySync) {
+      const anyTargetWork = state.targetKeyIds.some((id) => this._ledgerHasWork(state.keys[id]));
+      if (!state.targetKeyIds.length
+        || (!state.authorizedProviderIds.length && !anyTargetWork)) {
+        for (const id of state.targetKeyIds) {
+          const ledger = state.keys[id];
+          if (ledger) { ledger.conflicts = []; ledger.lastError = ''; }
+        }
         state.conflicts = [...credentialConflicts, ...owned.conflicts];
         if (!state.conflicts.length) state.lastSuccessAt = Date.now();
         this.stateStore.write(state);
         this.runtime.phase = state.conflicts.length ? 'partial' : 'idle';
         return;
       }
-      let key = this._selected(state, keys);
       const collected = await this._collect(state, refresh, owned.refreshed);
-      // 模型刷新可能耗时很久；规划必须使用此刻最新的 caller-key，而不是刷新前快照。
-      key = this._selected(state, readCallerKeys(this.callerKeysFile));
       if (!collected.providers.length && state.authorizedProviderIds.length) {
         throw new Error('provider 快照为空，无法确认是否全部移除，本轮停止权限写入');
       }
       this._checkRevision(revision);
-      const planned = buildPlan({
-        key, providers: collected.providers, groups: collected.groups,
-        authorizedProviderIds: state.authorizedProviderIds, providerCache: state.providers,
-      });
-      this._updateCaches(state, planned);
-      const merged = mergePlan({ key, state, planned });
-      state.suppressedModels = merged.suppressedModels;
-      state.suppressedAliases = merged.suppressedAliases;
-      state.conflicts = [...credentialConflicts, ...owned.conflicts, ...merged.conflicts]
-        .map(({ fatal, ...item }) => item);
-      if (merged.conflicts.some((c) => c.fatal)) throw new Error(merged.conflicts.find((c) => c.fatal).message);
-      const hasManagedWork = state.authorizedProviderIds.length || state.managed.models.length
-        || Object.keys(state.managed.aliases).length || state.disabledBySync;
-      const hadManaged = state.managed.models.length || Object.keys(state.managed.aliases).length || state.disabledBySync;
-      if (!hasManagedWork) {
+      let anySuccess = false;
+      let firstError = '';
+      let firstThrown = null;
+      let cachesUpdated = false;
+      for (const keyId of [...state.targetKeyIds]) {
         this._checkRevision(revision);
-        this.stateStore.write(state);
-      } else if (!merged.managedModels.length && !merged.preservedModelCount
-        && !merged.preservedAliasCount && !key.accounts.length && hadManaged) {
-        // Models 空列表可能是不限制。最后撤销只禁用，不把旧 Models/Aliases 写成空。
-        if (!key.off) {
-          this._checkRevision(revision);
-          this._assertKeyUnchanged(state, key);
-          await this.panel.callerKey('off-key', key.id);
-          this._progress(revision, state, (target) => { target.disabledBySync = true; target.pendingWrite = null; });
+        const ledger = this._ledger(state, keyId);
+        const key = readCallerKeys(this.callerKeysFile).find((k) => k.id === keyId);
+        const eligibility = keyEligibility({ ...key, offBySync: ledger.disabledBySync }, { allowSyncOff: true });
+        if (!eligibility.eligible) {
+          ledger.conflicts = [conflict('key-ineligible', `${key ? key.name || keyId : keyId}：${eligibility.reason}`, { providerIds: [] })];
+          ledger.lastError = eligibility.reason;
+          firstError = firstError || `${keyId}：${eligibility.reason}`;
+          continue;
         }
-      } else {
-        if (!merged.models.length) throw new Error('仍有手工 aliases 或 Accounts 限制，不能安全收敛为空；请使用专用 Key 或先在 magpie 处理');
-        this._checkRevision(revision);
-        if (!sameSet(key.models, merged.models)) {
-          this._assertKeyUnchanged(state, key);
-          state.pendingWrite = { managedModels: merged.managedModels, managedAliases: {}, groups: merged.groupSnapshots };
-          this.stateStore.write(state);
-          await this.panel.callerKey('models-key', key.id, { models: merged.models });
-          const verified = this._selected(state, readCallerKeys(this.callerKeysFile));
-          if (!sameSet(verified.models, merged.models)) throw new Error('Models 写入后回读不一致');
-          this._progress(revision, state, (target) => {
-            target.managed.models = merged.managedModels;
-            target.managed.groups = merged.groupSnapshots;
-            target.pendingWrite = null;
-          });
-        }
-        const currentAliases = this._assertKeyUnchanged(state, { ...key, models: merged.models }).aliases;
-        if (!sameAliases(currentAliases, merged.aliases)) {
-          state.pendingWrite = { managedModels: merged.managedModels, managedAliases: merged.managedAliases, groups: merged.groupSnapshots };
-          this.stateStore.write(state);
-          await this.panel.callerKey('aliases-key', key.id, { aliases: merged.aliases });
-          const verified = this._selected(state, readCallerKeys(this.callerKeysFile));
-          if (!sameAliases(verified.aliases, merged.aliases)) throw new Error('Aliases 写入后回读不一致');
-        }
-        this._progress(revision, state, (target) => {
-          target.managed.models = merged.managedModels;
-          target.managed.aliases = merged.managedAliases;
-          target.managed.groups = merged.groupSnapshots;
-          target.adoptedProviderIds = [...state.authorizedProviderIds];
-          target.pendingWrite = null;
+        const planned = buildPlan({
+          key, providers: collected.providers, groups: collected.groups,
+          authorizedProviderIds: state.authorizedProviderIds, providerCache: state.providers,
         });
-        if (key.off && state.disabledBySync) {
-          this._assertKeyUnchanged(state, { ...key, models: merged.models, aliases: merged.aliases });
-          await this.panel.callerKey('on-key', key.id);
-          this._progress(revision, state, (target) => { target.disabledBySync = false; target.pendingWrite = null; });
+        if (!cachesUpdated) { this._updateCaches(state, planned); cachesUpdated = true; }
+        const merged = mergePlan({ key, state: { ...state, ...ledger }, planned });
+        ledger.suppressedModels = merged.suppressedModels;
+        ledger.suppressedAliases = merged.suppressedAliases;
+        ledger.conflicts = merged.conflicts.map(({ fatal, ...item }) => item);
+        const fatal = merged.conflicts.find((c) => c.fatal);
+        if (fatal) {
+          ledger.lastError = fatal.message;
+          firstError = firstError || fatal.message;
+          if (!firstThrown) firstThrown = new Error(fatal.message);
+          continue;
+        }
+        try {
+          await this._applyTarget(revision, state, key, ledger, merged);
+          ledger.lastError = '';
+          ledger.lastSuccessAt = Date.now();
+          anySuccess = true;
+        } catch (e) {
+          if (e.code === 'STALE_SYNC') throw e;
+          ledger.lastError = e.message;
+          firstError = firstError || e.message;
+          if (!firstThrown) firstThrown = e;
         }
       }
-      state.lastSuccessAt = Date.now();
-      state.lastError = '';
+      state.conflicts = [...credentialConflicts, ...owned.conflicts];
+      if (anySuccess) state.lastSuccessAt = Date.now();
+      state.lastError = firstError;
       this._checkRevision(revision);
       this.stateStore.write(state);
-      this.runtime.phase = state.conflicts.length ? 'partial' : 'idle';
+      const hasConflicts = state.conflicts.length
+        || state.targetKeyIds.some((id) => (state.keys[id]?.conflicts || []).length);
+      this.runtime.phase = hasConflicts ? 'partial' : 'idle';
+      // 多目标互不阻断：所有目标都尝试后，再把第一个写入/致命错误抛给调用方。
+      if (firstThrown) throw firstThrown;
     } catch (e) {
       this.runtime.phase = 'error';
       this.runtime.lastError = e.message;
@@ -876,12 +1065,47 @@ class MagpieAliasSync {
 
   async status() {
     const runtime = { ...this.runtime, revision: this.revision, pending: !!this.pending };
+    const emptyUsage = { aliases: { used: 0, managed: 0, limit: ALIAS_LIMIT }, models: { used: 0, managed: 0, limit: MODEL_LIMIT } };
     try {
       const state = this.stateStore.read();
-      const keys = readCallerKeys(this.callerKeysFile).map((key) => ({
-        id: key.id, name: key.name, off: key.off, accountsRestricted: key.accounts.length > 0,
-        ...keyEligibility({ ...key, offBySync: state.disabledBySync && key.id === state.selectedKeyId }, { allowSyncOff: true }),
-      }));
+      const callerKeys = readCallerKeys(this.callerKeysFile);
+      const targets = state.targetKeyIds.map((id) => {
+        const key = callerKeys.find((k) => k.id === id);
+        const ledger = state.keys[id] || defaultKeyLedger();
+        const eligibility = keyEligibility({ ...key, offBySync: ledger.disabledBySync }, { allowSyncOff: true });
+        return {
+          id, name: key ? key.name : '',
+          eligible: eligibility.eligible, reason: eligibility.reason,
+          disabledBySync: ledger.disabledBySync,
+          aliases: { used: key ? Object.keys(key.aliases).length : 0, managed: Object.keys(ledger.managed.aliases).length, limit: ALIAS_LIMIT },
+          models: { used: key ? key.models.length : 0, managed: ledger.managed.models.length, limit: MODEL_LIMIT },
+          lastSuccessAt: ledger.lastSuccessAt, lastError: ledger.lastError,
+          conflicts: (ledger.conflicts || []).map((c) => ({ ...c, keyId: id, keyName: key ? key.name || id : id })),
+        };
+      });
+      const conflicts = [...(state.conflicts || []), ...targets.flatMap((t) => t.conflicts)];
+      const usage = {
+        aliases: {
+          used: targets.reduce((sum, t) => sum + t.aliases.used, 0),
+          managed: targets.reduce((sum, t) => sum + t.aliases.managed, 0),
+          limit: ALIAS_LIMIT,
+        },
+        models: {
+          used: targets.reduce((sum, t) => sum + t.models.used, 0),
+          managed: targets.reduce((sum, t) => sum + t.models.managed, 0),
+          limit: MODEL_LIMIT,
+        },
+      };
+      const keys = callerKeys.map((key) => {
+        const ledger = state.keys[key.id];
+        return {
+          id: key.id, name: key.name, off: key.off, accountsRestricted: key.accounts.length > 0,
+          isTarget: state.targetKeyIds.includes(key.id),
+          ...keyEligibility({ ...key, offBySync: !!(ledger && ledger.disabledBySync) }, { allowSyncOff: true }),
+        };
+      });
+      const lastSuccessAt = Math.max(state.lastSuccessAt || 0, ...targets.map((t) => t.lastSuccessAt || 0), 0);
+      const lastError = (targets.find((t) => t.lastError) || {}).lastError || state.lastError || '';
       let providers = [];
       try {
         providers = (await this._providers()).map((row) => {
@@ -901,34 +1125,28 @@ class MagpieAliasSync {
         }).sort((a, b) => a.name.localeCompare(b.name));
       } catch (e) {
         return {
-          available: false, selectedKeyId: state.selectedKeyId, keys, providers,
-          authorizedCount: state.authorizedProviderIds.length,
-          usage: { aliases: { used: Object.keys(state.managed.aliases).length, limit: ALIAS_LIMIT }, models: { used: state.managed.models.length, limit: MODEL_LIMIT } },
-          conflicts: state.conflicts, status: runtime, stateError: e.message,
+          available: false, targets, keys, providers: [], authorizedCount: state.authorizedProviderIds.length,
+          usage, conflicts, disabledBySync: targets.some((t) => t.disabledBySync),
+          lastSuccessAt, lastError, selectedKeyId: targets[0]?.id || '', selectedKeyName: targets[0]?.name || '',
+          status: runtime, stateError: e.message,
         };
       }
-      const selected = readCallerKeys(this.callerKeysFile).find((k) => k.id === state.selectedKeyId);
       return {
-        available: true,
-        selectedKeyId: state.selectedKeyId,
-        selectedKeyName: selected?.name || '',
-        keys, providers,
+        available: true, targets, keys, providers,
         authorizedCount: state.authorizedProviderIds.length,
-        usage: {
-          aliases: { used: selected ? Object.keys(selected.aliases).length : 0, managed: Object.keys(state.managed.aliases).length, limit: ALIAS_LIMIT },
-          models: { used: selected ? selected.models.length : 0, managed: state.managed.models.length, limit: MODEL_LIMIT },
-        },
-        conflicts: state.conflicts,
-        disabledBySync: state.disabledBySync,
-        lastSuccessAt: state.lastSuccessAt,
-        lastError: state.lastError,
+        usage, conflicts,
+        disabledBySync: targets.some((t) => t.disabledBySync),
+        lastSuccessAt, lastError,
+        selectedKeyId: targets[0]?.id || '',
+        selectedKeyName: targets[0]?.name || '',
         status: runtime,
       };
     } catch (e) {
       return {
-        available: false, selectedKeyId: '', keys: [], providers: [], authorizedCount: 0,
-        usage: { aliases: { used: 0, limit: ALIAS_LIMIT }, models: { used: 0, limit: MODEL_LIMIT } },
-        conflicts: [], status: runtime, stateError: e.message,
+        available: false, targets: [], keys: [], providers: [], authorizedCount: 0,
+        usage: emptyUsage, conflicts: [], disabledBySync: false,
+        lastSuccessAt: 0, lastError: '', selectedKeyId: '', selectedKeyName: '',
+        status: runtime, stateError: e.message,
       };
     }
   }

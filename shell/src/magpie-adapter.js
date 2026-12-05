@@ -350,20 +350,37 @@ let registryCache = null;
 function fetchJson(url, { timeoutMs = 15000 } = {}) {
   return new Promise((resolve) => {
     const mod = url.startsWith('https:') ? require('https') : require('http');
+    let settled = false;
+    const finish = (value, destroy = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (destroy) req.destroy();
+      resolve(value);
+    };
     const req = mod.get(url, proxy.withAgent('pluginRegistry',
       { headers: { 'User-Agent': 'wanneng2api-manager' }, timeout: timeoutMs }), (res) => {
+      res.on('aborted', () => finish(null, true));
+      res.on('error', () => finish(null, true));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        res.resume();
+        finish(null, true);
+        return;
+      }
       let data = '';
       res.on('data', (c) => (data += c));
       res.on('end', () => {
         try {
-          resolve(JSON.parse(data));
+          finish(JSON.parse(data));
         } catch {
-          resolve(null);
+          finish(null);
         }
       });
     });
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => { req.destroy(); resolve(null); });
+    // socket timeout 不覆盖代理握手和持续慢速响应，另设整个请求的截止时间。
+    const timer = setTimeout(() => finish(null, true), timeoutMs);
+    req.on('error', () => finish(null, true));
+    req.on('timeout', () => finish(null, true));
   });
 }
 

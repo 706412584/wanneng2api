@@ -88,7 +88,7 @@ systemctl enable --now wanneng2api
 
 ## Hub 聚合与模型别名
 
-- 「外网访问」的 **Magpie 公网模型别名**折叠卡片用于选择 aliases 同步目标 Key，并逐个授权自建、本地及社区 provider。不会默认选择第一把 Key，也不会改变隧道当前接受哪些 caller keys。
+- 「外网访问」的 **Magpie 公网模型别名**折叠卡片用于维护 aliases 同步目标 Key 列表，并逐个授权自建、本地及社区 provider。可以同时添加多把目标 Key，它们共享同一套 provider 授权并各自维护 Models/Aliases；新增目标会接管已授权 provider 的模型并写入裸名，移除目标只停止维护、不删除其现有权限（同步器自己禁用过的 Key 会还原）。不会自动使用第一把 Key，也不会改变隧道当前接受哪些 caller keys。
 - 唯一裸名映射到 `provider/model`；跨 provider 同名模型只使用成员全部已授权且精确匹配的静态 Hub 路由组。无法安全解析时保留冲突提示，不静默选择第一家，不自动建组或开放 `all`、`auto/*`。
 - 壳启动、平台恢复健康及每 10 分钟都会自动刷新四家自建 provider 的模型目录，**不依赖外网 aliases 是否授权**；因此本机 `127.0.0.1:17899` 的 Gateway 页面也能看到上游新增模型，旧模型不会长期混在目录里。magpie 的 `Refetch` 只会追加新模型，不会删除已下架的旧 picks，所以刷新后壳还会用各网关真实模型列表收敛 provider 的模型选择。刷新失败沿用上次目录，不当作全部删除。每 Key aliases 上限 200、Models 上限 500。
 - 首次授权可接管该 provider 的现有 direct aliases 和 `provider/*`，收敛为明确启用模型；无关手工映射与 Accounts 限制保留。外部修改会报告冲突而不反复覆盖，外部删除会持久抑制，只有重新明确授权该 provider 才恢复。最后撤销绝不写入可能表示“不限制”的空 Models：没有手工 Models、aliases 和 Accounts 时才改为禁用目标 Key，且只自动重新启用同步器自己禁用的 Key。
