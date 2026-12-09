@@ -122,7 +122,7 @@ function testImportedCodeArtsCommand() {
 }
 
 /** Dumate2API：node-script 平台、只开百度搭子、安装检测与运行环境 */
-function testDumateNodeScript() {
+async function testDumateNodeScript() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w2a-dumate-'));
   let manager;
   try {
@@ -164,6 +164,20 @@ function testDumateNodeScript() {
     const env = PlatformManager.prototype._buildEnv.call(manager, manager.getRuntime('dumate'));
     ok('node-script 以 ELECTRON_RUN_AS_NODE 运行',
       env.ELECTRON_RUN_AS_NODE === '1' && env.NO_PROXY === '*');
+
+    // 安装/更新补齐文件后，之前「程序未安装」的红色错误不能一直挂着
+    const adminRt = manager.getRuntime('dumate-admin');
+    adminRt.setStatus('error', '程序未安装: old 不存在');
+    const snap = adminRt.snapshot();
+    ok('文件补齐后旧安装错误自动清除', snap.status === 'stopped' && snap.lastError === '',
+      JSON.stringify({ status: snap.status, lastError: snap.lastError }));
+
+    // 网关启动成功后应带起管理台（用户从更新中心安装时也要有账号入口）
+    const starts = [];
+    manager.start = async (id) => { starts.push(id); manager.getRuntime(id).proc = { pid: 1 }; };
+    manager.ensureSibling('dumate');
+    await new Promise((r) => setTimeout(r, 0));
+    ok('网关启动时拉起管理台', starts.join(',') === 'dumate-admin', starts.join(','));
   } finally {
     if (manager) manager.destroy();
     fs.rmSync(root, { recursive: true, force: true });
@@ -489,7 +503,7 @@ async function main() {
   console.log('[CodeArts 导入配置回归：不启动进程]');
   testImportedCodeArtsCommand();
   console.log('[Dumate2API node-script 回归：不启动进程]');
-  testDumateNodeScript();
+  await testDumateNodeScript();
   console.log('[更新源版本解析回归：不联网]');
   testUpdaterVersionParsing();
   if (process.argv.includes('--config-only')) {

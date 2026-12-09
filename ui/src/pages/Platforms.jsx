@@ -681,17 +681,19 @@ function PlatformCard({ p, busy, onAction, onOpenPanel, onRefresh }) {
   const stopLabel = p.adopted ? '停止托管' : p.type === 'external' ? '停止监控' : '停止'
   // 四家自研网关有原生管理面板；内核（external）没有，仍走「打开面板」
   const hasManager = !!p.id && ['workbuddy', 'codearts', 'loomy', 'lingxi'].includes(p.id)
+  // Dumate2API 没有原生账号面板，但程序来自 Release，需要「安装」这一入口。
+  const installable = hasManager || p.id === 'dumate' || p.id === 'dumate-admin'
   const [managerOpen, setManagerOpen] = useState(false)
   const [install, setInstall] = useState(null)
   const [installError, setInstallError] = useState('')
   const toast = useToast()
   const installBusy = install && ['checking', 'downloading', 'extracting', 'starting', 'registering'].includes(install.status)
-  const needsInstall = hasManager && ((!p.installed && !p.adopted && p.state !== 'healthy')
+  const needsInstall = installable && ((!p.installed && !p.adopted && p.state !== 'healthy')
     || ['error', 'installed-without-provider', 'needs-import'].includes(install?.status))
-  const showProgress = hasManager && install && install.status !== 'installed'
+  const showProgress = installable && install && install.status !== 'installed'
 
   useEffect(() => {
-    if (!hasManager) return undefined
+    if (!installable) return undefined
     let alive = true
     const load = async () => {
       try {
@@ -702,7 +704,7 @@ function PlatformCard({ p, busy, onAction, onOpenPanel, onRefresh }) {
     load()
     const timer = setInterval(load, installBusy ? 1000 : 5000)
     return () => { alive = false; clearInterval(timer) }
-  }, [p.id, hasManager, installBusy])
+  }, [p.id, installable, installBusy])
 
   const startInstall = async () => {
     setInstallError('')

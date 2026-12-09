@@ -266,6 +266,38 @@ async function main() {
     await successUpdater.installTasks.get('workbuddy');
     assert.strictEqual(successUpdater.installStatus('workbuddy').status, 'installed-without-provider', '成功监听但无 magpie 也应保留成功安装结果');
     assert.strictEqual(successManager.getRuntime('workbuddy').cfg.type, 'node');
+
+    // 从「更新中心 → 立即更新」首次装 Dumate2API 时走的是 _runApply，
+    // 也必须补齐 Key、provider 与管理台（用户实际踩到的路径）。
+    const upStore = new ConfigStore(path.join(root, 'update-data'));
+    const dp = upStore.getPlatform('dumate');
+    dp.workDir = path.join(root, 'update-dumate');
+    const upManager = {
+      getRuntime: () => ({ proc: {}, cfg: dp, setStatus() {}, appendLog() {} }),
+      isInstalled: () => true,
+      emit() {},
+      start: async () => {},
+      stop: async () => {},
+    };
+    const upUpdater = new PlatformUpdater({ manager: upManager, store: upStore, dataDir: path.join(root, 'update-root') });
+    upUpdater._download = async () => path.join(root, 'fake.zip');
+    upUpdater._replaceDir = async () => {
+      fs.mkdirSync(path.join(dp.workDir, 'src', 'admin'), { recursive: true });
+      fs.writeFileSync(path.join(dp.workDir, 'src', 'server.js'), '');
+      fs.writeFileSync(path.join(dp.workDir, 'src', 'admin', 'server.js'), '');
+      return {};
+    };
+    upUpdater._waitHealthy = async () => true;
+    let updateRegistered = 0;
+    let updateSibling = 0;
+    upUpdater.registerProvider = async () => { updateRegistered++; return { ok: true, message: 'ok' }; };
+    upUpdater._startSibling = () => { updateSibling++; };
+    const updateResult = await upUpdater._runApply(dp, upManager.getRuntime(), { latest: '2.2.0', assetUrl: 'http://x/fake.zip' });
+    assert.strictEqual(updateResult.ok, true, JSON.stringify(updateResult));
+    assert(/^sk-dumate-[0-9a-f]{48}$/.test(upStore.getPlatform('dumate').run.env.DUMATE2API_KEY || ''), '更新安装也要生成网关 Key');
+    assert.strictEqual(updateRegistered, 1, '更新安装后要注册 magpie provider');
+    assert.strictEqual(updateSibling, 1, '更新安装后要拉起管理台');
+
     console.log('PASS 新用户目录、公开 Release、下载进度/校验、完整解包、默认配置、已有路径保护、重复安装与 magpie 降级');
   } finally {
     if (manager) await manager.stopAll().catch(() => {});

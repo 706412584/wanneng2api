@@ -266,13 +266,21 @@ class PlatformRuntime {
 
   snapshot() {
     const cfg = this.cfg;
+    const installed = this.mgr.isInstalled(this.id);
+    // 安装/更新流程把文件补齐后，之前「程序未安装」的启动错误已经失效。
+    // 不清掉的话卡片会一直显示红色错误，用户看不到可用的「启动」。
+    if (installed && this.status === 'error' && /^程序未安装/.test(this.lastError || '')) {
+      this.status = 'stopped';
+      this.lastError = '';
+      this.missingBinary = false;
+    }
     return {
       id: this.id,
       name: cfg.name || this.id,
       type: cfg.type || '',
       enabled: !!cfg.enabled,
       mode: cfg.mode || '',
-      installed: this.mgr.isInstalled(this.id),
+      installed,
       missingBinary: this.missingBinary,
       workDir: this.mgr.store.platformWorkDir(cfg),
       status: this.status,
@@ -322,6 +330,7 @@ class PlatformManager extends EventEmitter {
     fs.mkdirSync(this.logsPlatformsDir, { recursive: true });
     this.rts = new Map();
     this._stopping = false;
+    this._siblingStarting = false;
     for (const p of store.platforms.platforms) {
       this.rts.set(p.id, new PlatformRuntime(p.id, p, this));
     }
@@ -743,6 +752,21 @@ class PlatformManager extends EventEmitter {
 
   // ── 启动 ──
   /**
+   * 伴生进程：Dumate2API 网关只有 API，管理台（9081）才是账号入口。
+   * 网关启动/安装成功后确保管理台也在跑；用户单独停掉管理台不会在这里
+   * 被立刻拉起，下一次启动网关时才补。
+   */
+  ensureSibling(id) {
+    if (id !== 'dumate' || this._stopping || this._siblingStarting) return;
+    const rt = this.getRuntime('dumate-admin');
+    if (!rt || rt.proc || rt.stopping || !this.isInstalled('dumate-admin')) return;
+    this._siblingStarting = true;
+    this.start('dumate-admin', { waitForHealth: false })
+      .catch((e) => this.log.warn(`[platform:dumate] 管理台启动失败: ${e.message}`))
+      .finally(() => { this._siblingStarting = false; });
+  }
+
+  /**
    * @param {object} [opts]
    * @param {boolean} [opts.forUpdate] 更新流程内部重启（替换完文件后要把平台
    *   拉起来）。平台原本没在运行时，更新期间状态一直是 updating，这条守卫
@@ -972,6 +996,7 @@ class PlatformManager extends EventEmitter {
     // 5. 等待首次健康；首次安装只要求监听，空账号池的 503 不算安装失败。
     if (!waitForHealth) {
       this._scheduleHealthTimer(rt);
+      this.ensureSibling(id);
       return rt.snapshot();
     }
     const ok = await this._waitForFirstHealth(rt, this._startTimeoutSec(rt));
@@ -981,6 +1006,7 @@ class PlatformManager extends EventEmitter {
       rt.setStatus('unhealthy', `启动后 ${this._startTimeoutSec(rt)}s 内健康检查未通过（进程仍在，继续巡检）`);
     }
     this._scheduleHealthTimer(rt);
+    this.ensureSibling(id);
     return rt.snapshot();
   }
 

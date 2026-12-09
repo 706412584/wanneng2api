@@ -333,17 +333,11 @@ class PlatformUpdater {
   /**
    * 安装完 Dumate2API 后顺带拉起管理台：网关只有 API，没有前端，
    * 不启动 9081 用户就没地方加搭子账号。失败不影响网关安装结果。
+   * 统一走 PlatformManager.ensureSibling，避免与 start() 并发起两份。
    */
-  async _startSibling(id) {
+  _startSibling(id) {
     if (id !== 'dumate') return;
-    const rt = this.manager.getRuntime('dumate-admin');
-    if (!rt || rt.proc || !this.manager.isInstalled('dumate-admin')) return;
-    try {
-      await this.manager.start('dumate-admin', { waitForHealth: false });
-      this.log.info('[platform:dumate] 管理台已启动（9081）');
-    } catch (e) {
-      this.log.warn(`[platform:dumate] 管理台启动失败: ${e.message}`);
-    }
+    if (typeof this.manager.ensureSibling === 'function') this.manager.ensureSibling(id);
   }
 
   _writeInitialConfig(id, workDir, port) {
@@ -524,6 +518,7 @@ class PlatformUpdater {
   /** 后台更新流程（原 apply 主体，不再向外抛错——失败通过状态与告警呈现） */
   async _runApply(p, rt, info) {
     const id = p.id;
+    const workDir = this.store.platformWorkDir(p);
     const strategy = (p.updater && p.updater.strategy) || 'replace-binary';
     const updDir = path.join(this.updatesDir(id), String(info.latest).replace(/[^\w.-]/g, '_'));
     fs.mkdirSync(updDir, { recursive: true });
@@ -578,6 +573,11 @@ class PlatformUpdater {
       manifest.binaryPath = installed.binaryPath || '';
       fs.writeFileSync(marker, JSON.stringify(manifest));
 
+      // 从更新中心把 Dumate2API「首次更新」进来时，走的是这条路径而不是
+      // install()。这里补齐安装步骤，否则没有网关 Key、没有 magpie
+      // provider，表现就是「网关起来了但所有模型请求 401」。
+      if (id === 'dumate') this._writeInitialConfig(id, workDir, p.port);
+
       // 5. 重启 + 健康验证。
       // 已禁用的平台不能在更新后启动（start() 会拒绝 enabled=false），
       // 但那不是更新失败：文件已经装好了，只是用户没打算让它跑。
@@ -602,6 +602,17 @@ class PlatformUpdater {
         if (!healthy) {
           throw new Error(`更新后 ${HEALTH_VERIFY_SEC}s 健康验证未通过`);
         }
+      }
+
+      // 更新路径同样要注册 provider / 拉起管理台；失败不回滚更新本身。
+      if (id === 'dumate') {
+        try {
+          const registration = await this.registerProvider(id);
+          if (!registration.ok) this.log.warn(`[update:dumate] 注册到 magpie 失败: ${registration.message}`);
+        } catch (e) {
+          this.log.warn(`[update:dumate] 注册到 magpie 失败: ${e.message}`);
+        }
+        this._startSibling(id);
       }
 
       // 6. 成功：登记版本，清理旧备份
