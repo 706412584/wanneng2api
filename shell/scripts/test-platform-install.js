@@ -43,6 +43,15 @@ async function main() {
     assert.strictEqual(store.getPlatform('workbuddy').updater.repo, '706412584/workbuddy2api');
     assert.strictEqual(store.getPlatform('codearts').updater.repo, '706412584/codearts2api-panel');
     assert.strictEqual(store.getPlatform('workbuddy').updater.strategy, 'replace-dir');
+    const dumate = store.getPlatform('dumate');
+    assert.strictEqual(dumate.type, 'node-script');
+    assert.strictEqual(dumate.run.entry, 'src/server.js');
+    assert.strictEqual(dumate.updater.repo, 'wearetheone777/dumate2api');
+    assert.strictEqual(dumate.run.env.DUMATE_DUMATE_SOURCE, 'web');
+    assert.strictEqual(dumate.run.env.DUMATE_QODER_AUTOSTART, 'off');
+    assert.strictEqual(store.platformWorkDir(dumate), path.join(store.dataDir, 'platforms', 'dumate2api'));
+    assert.strictEqual(store.getPlatform('dumate-admin').type, 'node-script');
+    assert.strictEqual(store.getPlatform('dumate-admin').updater, undefined, '管理台不单独更新');
     const realAssets = ['loomy2api-v2.8.0.zip', 'SHA256SUMS.txt'];
     const loomyPattern = new RegExp(store.getPlatform('loomy').updater.assetPattern, 'i');
     assert.deepStrictEqual(realAssets.filter((name) => loomyPattern.test(name)), ['loomy2api-v2.8.0.zip'], 'Loomy 不能选校验文件');
@@ -71,6 +80,22 @@ async function main() {
       magpieDir: path.join(root, 'missing-magpie-config'),
     });
     updater.check = async () => ({ checked: true, latest: '1.0.0', assetName: 'gateway.zip', assetUrl: `${base}/asset`, assetSize: payload.length, sha256: digest });
+
+    // Dumate2API：不写 Go 风格 config.json，只生成 env Key；管理台安装状态
+    // 与网关共用，避免两张卡各装一份。
+    const dumateDir = path.join(root, 'dumate');
+    fs.mkdirSync(dumateDir, { recursive: true });
+    updater._writeInitialConfig('dumate', dumateDir, dumate.port);
+    const dumateCfg = store.getPlatform('dumate');
+    assert(/^sk-dumate-[0-9a-f]{48}$/.test(dumateCfg.run.env.DUMATE2API_KEY), '安装时必须生成随机网关 Key');
+    assert(!fs.existsSync(path.join(dumateDir, 'config.json')), 'Dumate2API 不生成 config.json');
+    assert(fs.existsSync(path.join(dumateDir, 'data')), '安装时应准备 data 目录');
+    assert.strictEqual(updater._gatewayApiKey('dumate', dumateCfg, {}), dumateCfg.run.env.DUMATE2API_KEY);
+    const dumateKey = dumateCfg.run.env.DUMATE2API_KEY;
+    updater._writeInitialConfig('dumate', dumateDir, dumate.port);
+    assert.strictEqual(store.getPlatform('dumate').run.env.DUMATE2API_KEY, dumateKey, '重复安装不能换 Key');
+    assert.strictEqual(updater.installStatus('dumate-admin').id, 'dumate', '管理台安装状态与网关共用');
+
     const first = await updater.install('workbuddy');
     const second = await updater.install('workbuddy');
     assert.strictEqual(first.started, true);
@@ -122,6 +147,7 @@ async function main() {
       codearts: { api_key: 'ca-ordinary', admin_key: 'ca-admin-must-not-use' },
       loomy: { api_keys: ['loomy-config'] },
       lingxi: { api_key: 'lx-config' },
+      dumate: { ignored: true },
     };
     const credentialPlatforms = new Map();
     for (const [id, cfg] of Object.entries(credentialConfigs)) {
@@ -133,6 +159,7 @@ async function main() {
         CA2A_API_KEY: '',
         LOOMY_API_KEYS: id === 'loomy' ? 'loomy-first,loomy-second' : '',
         API_KEY: '',
+        DUMATE2API_KEY: id === 'dumate' ? 'dm-env' : '',
       } } });
     }
     const providerFile = path.join(magpieDir, 'providers.json');
@@ -171,6 +198,7 @@ async function main() {
       ['wanneng-codearts', 'ca-ordinary'],
       ['wanneng-loomy', 'loomy-first'],
       ['wanneng-lingxi', 'lx-config'],
+      ['wanneng-dumate', 'dm-env'],
     ]);
     assert(keyCalls.every((c) => c.action === 'key'), '已有 provider 绝不能重复 add');
     assert(keyCalls.every((c) => c.key !== 'ca-admin-must-not-use'), 'CodeArts admin_key 不能作为普通 Key');

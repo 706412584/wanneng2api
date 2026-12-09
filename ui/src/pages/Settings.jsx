@@ -11,6 +11,8 @@ const PLATFORM_CHOICES = [
   { id: 'codearts', label: 'CodeArts2API' },
   { id: 'loomy', label: 'Loomy2API' },
   { id: 'lingxi', label: 'Lingxi2API' },
+  { id: 'dumate', label: 'Dumate2API（百度搭子）' },
+  { id: 'dumate-admin', label: 'Dumate2API 管理台' },
   { id: 'magpie-web', label: 'Magpie 控制台' },
   { id: 'magpie', label: 'Magpie 网关（探测外部实例）' },
   { id: 'sub2api', label: 'Sub2API' }

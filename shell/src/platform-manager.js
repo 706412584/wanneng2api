@@ -380,6 +380,11 @@ class PlatformManager extends EventEmitter {
     const cfg = rt.cfg;
     if (cfg.type === 'external' || cfg.managed === false) return true;
     try {
+      if (cfg.type === 'node-script') {
+        const root = this.store.platformWorkDir(cfg);
+        const entry = (cfg.run && cfg.run.entry) || 'src/server.js';
+        return fs.existsSync(path.join(root, entry));
+      }
       if (['workbuddy', 'codearts', 'loomy', 'lingxi'].includes(id)) {
         const root = this.store.platformWorkDir(cfg);
         if (cfg.type === 'python-module') return fs.existsSync(path.join(root, cfg.run.module || id, '__main__.py'));
@@ -428,6 +433,17 @@ class PlatformManager extends EventEmitter {
       const py = this._resolvePython(rt);
       const args = ['-m', run.module || cfg.id, ...(run.args || [])];
       return { command: py, args, cwd: workDir };
+    }
+
+    // 纯 Node 平台：用壳自己的运行时执行（打包后是 Electron 可执行文件，
+    // 由 ELECTRON_RUN_AS_NODE=1 切成 Node 模式），不要求用户装系统 Node。
+    if (cfg.type === 'node-script') {
+      const entry = run.entry || 'src/server.js';
+      const script = path.isAbsolute(entry) ? entry : path.join(workDir, entry);
+      if (!fs.existsSync(script)) {
+        throw new Error(`程序未安装: ${script} 不存在（工作目录 ${workDir}），请先点击安装`);
+      }
+      return { command: process.execPath, args: [script, ...(run.args || [])], cwd: workDir };
     }
 
     let binary = run.binary || '';
@@ -509,6 +525,9 @@ class PlatformManager extends EventEmitter {
     }
     env.NO_PROXY = '*';
     env.no_proxy = '*';
+    // node-script：process.execPath 是 Electron；这个变量让同一文件以
+    // Node 模式运行脚本，而不是再开一个壳窗口（开发期是 node，无害）。
+    if (cfg.type === 'node-script') env.ELECTRON_RUN_AS_NODE = '1';
     const extra = (cfg.run && cfg.run.env) || {};
     for (const [k, v] of Object.entries(extra)) env[k] = v;
     // sub2api 依赖注入（§8.2-4）：影子进程用 manager.json sub2api 段的端口
@@ -1094,7 +1113,7 @@ class PlatformManager extends EventEmitter {
       const rt = this.getRuntime(id);
       if (!rt) return;
       if (rt.cfg.enabled === false) return;
-      if (['workbuddy', 'codearts', 'loomy', 'lingxi'].includes(id) && !this.isInstalled(id)) return;
+      if (['workbuddy', 'codearts', 'loomy', 'lingxi', 'dumate', 'dumate-admin'].includes(id) && !this.isInstalled(id)) return;
       if (delaySec > 0) await new Promise((r) => setTimeout(r, delaySec * 1000));
       try {
         await this.start(id);

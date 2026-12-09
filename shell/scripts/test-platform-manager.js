@@ -121,6 +121,55 @@ function testImportedCodeArtsCommand() {
   }
 }
 
+/** Dumate2API：node-script 平台、只开百度搭子、安装检测与运行环境 */
+function testDumateNodeScript() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w2a-dumate-'));
+  let manager;
+  try {
+    const store = new ConfigStore(path.join(root, 'data'));
+    const d = store.getPlatform('dumate');
+    const a = store.getPlatform('dumate-admin');
+    ok('Dumate2API 默认平台已注册', !!d && d.type === 'node-script' && d.run.entry === 'src/server.js',
+      JSON.stringify(d && { type: d.type, entry: d.run && d.run.entry }));
+    ok('Dumate2API 只启用百度搭子通道', d.run.env.DUMATE_DUMATE_SOURCE === 'web'
+      && d.run.env.DUMATE_QWENWORK_AUTOSTART === 'off'
+      && d.run.env.DUMATE_TRAEWORK_AUTOSTART === 'off'
+      && d.run.env.DUMATE_QODER_AUTOSTART === 'off'
+      && d.run.env.DUMATE_WORKBUDDY_WINDOW_PROBE === '0');
+    ok('Dumate2API 工作目录落在数据目录内',
+      store.platformWorkDir(d) === path.join(store.dataDir, 'platforms', 'dumate2api'),
+      store.platformWorkDir(d));
+    ok('管理台与网关共用程序与 data 目录',
+      store.platformWorkDir(a) === store.platformWorkDir(d) && a.run.env.DUMATE_ADMIN_DATA === './data');
+
+    const rt = { cfg: { ...d, workDir: path.join(root, 'work') } };
+    const ctx = { store: { platformWorkDir: (p) => path.resolve(p.workDir) } };
+    let missing = '';
+    try { PlatformManager.prototype._resolveCommand.call(ctx, rt); } catch (e) { missing = e.message; }
+    ok('未安装时给出明确提示', /程序未安装/.test(missing), missing);
+    fs.mkdirSync(path.join(rt.cfg.workDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(rt.cfg.workDir, 'src', 'server.js'), '');
+    const cmd = PlatformManager.prototype._resolveCommand.call(ctx, rt);
+    ok('node-script 用壳运行时执行入口', cmd.command === process.execPath
+      && cmd.args[0] === path.join(rt.cfg.workDir, 'src', 'server.js') && cmd.cwd === rt.cfg.workDir,
+    JSON.stringify(cmd));
+
+    manager = new PlatformManager({ store, dataDir: store.dataDir });
+    ok('入口文件缺失时视为未安装',
+      manager.isInstalled('dumate') === false && manager.isInstalled('dumate-admin') === false);
+    fs.mkdirSync(path.join(store.platformWorkDir(d), 'src', 'admin'), { recursive: true });
+    fs.writeFileSync(path.join(store.platformWorkDir(d), 'src', 'admin', 'server.js'), '');
+    ok('入口文件存在即视为已安装',
+      manager.isInstalled('dumate-admin') === true && manager.isInstalled('dumate') === false);
+    const env = PlatformManager.prototype._buildEnv.call(manager, manager.getRuntime('dumate'));
+    ok('node-script 以 ELECTRON_RUN_AS_NODE 运行',
+      env.ELECTRON_RUN_AS_NODE === '1' && env.NO_PROXY === '*');
+  } finally {
+    if (manager) manager.destroy();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 /** 更新源与版本解析：纯函数，不联网 */
 function testUpdaterVersionParsing() {
   const { versionFromAsset, isNewerVersion } = require('../src/updater');
@@ -439,6 +488,8 @@ async function main() {
   await testDisabledPlatformUpdateSucceeds();
   console.log('[CodeArts 导入配置回归：不启动进程]');
   testImportedCodeArtsCommand();
+  console.log('[Dumate2API node-script 回归：不启动进程]');
+  testDumateNodeScript();
   console.log('[更新源版本解析回归：不联网]');
   testUpdaterVersionParsing();
   if (process.argv.includes('--config-only')) {

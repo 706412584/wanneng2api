@@ -221,11 +221,15 @@ class PlatformUpdater {
   }
 
   installStatus(id) {
+    // 管理台和网关共用同一份程序目录；安装状态也共用，避免两张卡
+    // 各下一份包、互相覆盖。
+    if (id === 'dumate-admin') id = 'dumate';
     return this.installStates.get(id) || { id, status: this.manager.isInstalled(id) ? 'installed' : 'not-installed' };
   }
 
   install(id) {
-    if (!['workbuddy', 'codearts', 'loomy', 'lingxi'].includes(id)) throw new Error('该平台不支持一键安装');
+    if (id === 'dumate-admin') id = 'dumate';
+    if (!['workbuddy', 'codearts', 'loomy', 'lingxi', 'dumate'].includes(id)) throw new Error('该平台不支持一键安装');
     if (this.manager.isInstalled(id) && !['error', 'installed-without-provider'].includes(this.installStatus(id).status)) {
       return Promise.resolve({ started: false, installed: true, ...this.installStatus(id) });
     }
@@ -249,6 +253,8 @@ class PlatformUpdater {
     const stage = path.join(this.dataDir, 'updates', id, 'install');
     const extractDir = path.join(stage, 'extracted');
     if (this.manager.isInstalled(id)) {
+      // 手工拷进来的 Dumate2API 可能没有网关 Key：补齐后再启动/注册。
+      if (id === 'dumate') this._writeInitialConfig(id, workDir, p.port);
       this._installState(id, { status: 'starting', message: '程序已在目录中，正在恢复启动与注册…' });
       try {
         const rt = this.manager.getRuntime(id);
@@ -256,6 +262,7 @@ class PlatformUpdater {
         const listening = rt.adopted || await this.manager.waitForListening(id);
         if (!listening) throw new Error('程序已安装，但服务未能监听端口，请查看平台日志');
         const registration = await this.registerProvider(id);
+        await this._startSibling(id);
         this._installState(id, {
           status: registration.ok ? 'installed' : 'installed-without-provider',
           message: registration.ok ? '安装完成，请在管理中添加账号' : `安装完成；${registration.message}`,
@@ -312,6 +319,7 @@ class PlatformUpdater {
       if (!listening) throw new Error('程序已安装，但服务未能监听端口，请查看平台日志');
       this._installState(id, { status: 'registering', message: '正在注册到 magpie…', version: info.latest });
       const registration = await this.registerProvider(id);
+      await this._startSibling(id);
       this._installState(id, {
         status: registration.ok ? 'installed' : 'installed-without-provider',
         message: registration.ok ? '安装完成，请在管理中添加账号' : `安装完成；${registration.message}`,
@@ -322,7 +330,36 @@ class PlatformUpdater {
     }
   }
 
+  /**
+   * 安装完 Dumate2API 后顺带拉起管理台：网关只有 API，没有前端，
+   * 不启动 9081 用户就没地方加搭子账号。失败不影响网关安装结果。
+   */
+  async _startSibling(id) {
+    if (id !== 'dumate') return;
+    const rt = this.manager.getRuntime('dumate-admin');
+    if (!rt || rt.proc || !this.manager.isInstalled('dumate-admin')) return;
+    try {
+      await this.manager.start('dumate-admin', { waitForHealth: false });
+      this.log.info('[platform:dumate] 管理台已启动（9081）');
+    } catch (e) {
+      this.log.warn(`[platform:dumate] 管理台启动失败: ${e.message}`);
+    }
+  }
+
   _writeInitialConfig(id, workDir, port) {
+    // Dumate2API 不读 config.json：它的运行时配置来自环境变量与 data/。
+    // 这里只生成一把网关 Key（写回 platforms.json 的 run.env），供
+    // magpie provider 使用；其余账号/Key 由管理台维护。
+    if (id === 'dumate') {
+      const platform = this.store.getPlatform(id);
+      const env = { ...((platform && platform.run && platform.run.env) || {}) };
+      if (!env.DUMATE2API_KEY) {
+        env.DUMATE2API_KEY = 'sk-dumate-' + require('crypto').randomBytes(24).toString('hex');
+        this.store.updatePlatform(id, { run: { ...((platform && platform.run) || {}), env } });
+      }
+      fs.mkdirSync(path.join(workDir, 'data'), { recursive: true });
+      return;
+    }
     const file = path.join(workDir, 'config.json');
     if (fs.existsSync(file)) return;
     if (fs.existsSync(path.join(workDir, 'accounts.json'))
@@ -372,12 +409,13 @@ class PlatformUpdater {
     if (id === 'codearts') return clean(env.CA2A_API_KEY) || clean(cfg.api_key);
     if (id === 'loomy') return first(env.LOOMY_API_KEYS || env.API_KEY || cfg.api_keys);
     if (id === 'lingxi') return clean(env.WB2A_API_KEY) || clean(cfg.api_key);
+    if (id === 'dumate') return clean(env.DUMATE2API_KEY);
     return '';
   }
 
   async _providerKeyAction(id, { allowAdd }) {
     const p = this.store.getPlatform(id);
-    if (!p || !['workbuddy', 'codearts', 'loomy', 'lingxi'].includes(id)) return { ok: false, message: '该平台不支持注册为自研网关' };
+    if (!p || !['workbuddy', 'codearts', 'loomy', 'lingxi', 'dumate'].includes(id)) return { ok: false, message: '该平台不支持注册为自研网关' };
     if (!this.manager.isInstalled(id)) {
       return allowAdd
         ? { ok: false, message: '网关尚未安装' }

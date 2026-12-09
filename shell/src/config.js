@@ -25,7 +25,7 @@ function defaultManagerConfig() {
       closeAction: 'tray',            // tray | quit
       autoStart: false,               // 开机自启（app.setLoginItemSettings）
       startMinimized: false,
-      autoStartPlatforms: ['workbuddy', 'codearts', 'loomy', 'lingxi', 'magpie', 'magpie-web'],
+      autoStartPlatforms: ['workbuddy', 'codearts', 'loomy', 'lingxi', 'dumate', 'dumate-admin', 'magpie', 'magpie-web'],
       autoStartDelaySec: 0,
       keepAwake: false,               // 阻止系统睡眠；不阻止显示器息屏
     },
@@ -270,6 +270,84 @@ function defaultPlatforms({ forInstall = false, dataDir = appDataDir() } = {}) {
           strategy: 'replace-dir',
           preserveGlobs: ['config.json', 'auths/**', 'data/**'],
         },
+        restart: { baseBackoffSec: 2, maxBackoffSec: 300, maxRetries: 0 },
+      },
+      {
+        // Dumate2API：纯 Node 网关（百度搭子 / 千问办公 / TRAE / Qoder /
+        // WorkBuddy）。这里只启用百度搭子的网页凭证链路，其余通道的
+        // 自启/探测全部关掉——没有账号的通道本来也不能用，关掉可以少
+        // 一轮无谓的上游请求。管理台是独立进程（9081），账号与 Key 在
+        // 那里维护。
+        id: 'dumate',
+        name: 'Dumate2API（百度搭子）',
+        type: 'node-script',
+        enabled: true,
+        mode: 'managed',
+        // 相对数据目录：首次安装和已有 platforms.json 合并时都能落到
+        // %APPDATA%/wanneng2api/platforms/dumate2api，不依赖开发机路径。
+        workDir: 'platforms/dumate2api',
+        run: {
+          entry: 'src/server.js',
+          args: [],
+          env: {
+            NO_PROXY: '*',
+            DUMATE_DUMATE_SOURCE: 'web',
+            DUMATE_QWENWORK_AUTOSTART: 'off',
+            DUMATE_TRAEWORK_AUTOSTART: 'off',
+            DUMATE_QODER_AUTOSTART: 'off',
+            DUMATE_WORKBUDDY_WINDOW_PROBE: '0',
+            // 相对 cwd（workDir）：网关与管理台必须指向同一个数据目录。
+            DUMATE_ADMIN_DATA: './data',
+          },
+        },
+        port: 9080,
+        adoptHints: ['dumate2api'],
+        health: {
+          url: 'http://127.0.0.1:9080/health',
+          intervalSec: 15,
+          timeoutSec: 3,
+          failThreshold: 3,
+          okThreshold: 1,
+        },
+        // 管理台才是账号/Key 的操作入口，网关本身没有前端。
+        adminPanel: 'http://127.0.0.1:9081/',
+        updater: {
+          repo: 'wearetheone777/dumate2api',
+          assetPattern: '^dumate2api-v[0-9.]+\\.zip$',
+          strategy: 'replace-dir',
+          // 账号、Key、签到与用量都在 data/ 下；升级只能动程序。
+          preserveGlobs: ['data/**', 'data'],
+        },
+        restart: { baseBackoffSec: 2, maxBackoffSec: 300, maxRetries: 0 },
+      },
+      {
+        // 与 dumate 共用程序和 data 目录，只是另一个进程（9081）。
+        // 不配 updater：更新由 dumate 卡统一负责。
+        id: 'dumate-admin',
+        name: 'Dumate2API 管理台',
+        type: 'node-script',
+        enabled: true,
+        mode: 'managed',
+        workDir: 'platforms/dumate2api',
+        run: {
+          entry: 'src/admin/server.js',
+          args: [],
+          env: {
+            NO_PROXY: '*',
+            DUMATE_ADMIN_DATA: './data',
+            DUMATE_ADMIN_PORT: '9081',
+            DUMATE_ADMIN_GATEWAY_PORT: '9080',
+          },
+        },
+        port: 9081,
+        health: {
+          url: 'http://127.0.0.1:9081/',
+          intervalSec: 20,
+          timeoutSec: 5,
+          failThreshold: 3,
+          okThreshold: 1,
+        },
+        adminPanel: 'http://127.0.0.1:9081/',
         restart: { baseBackoffSec: 2, maxBackoffSec: 300, maxRetries: 0 },
       },
       {
