@@ -278,6 +278,19 @@ export const api = new Proxy({
   magpieLogin: (provider, method) => request('/api/magpie/login', { method: 'POST', body: { provider, method }, timeout: 60000 }),
   magpieLoginStatus: (provider) => request(`/api/magpie/login/status?provider=${encodeURIComponent(provider)}`),
   magpieLogout: (provider) => request('/api/magpie/logout', { method: 'POST', body: { provider }, timeout: 60000 }),
+  // 插件账号 JSON 导入/导出：小浣熊、Amazon Quick
+  magpieAccountsImport: (provider, text) => request('/api/magpie/accounts/import', {
+    method: 'POST', body: { provider, text }, timeout: 120000,
+  }),
+  magpieAccountsExport: (provider, includePasswords = false) => {
+    const qs = new URLSearchParams({ provider, ...(includePasswords ? { passwords: '1' } : {}) })
+    return request(`/api/magpie/accounts/export?${qs}`, { timeout: 60000 })
+  },
+  // 小浣熊账号保活：密码只保存在壳本地（加密），到期前用密码重新登录
+  raccoonKeeper: () => request('/api/raccoon/keeper', { timeout: 20000 }),
+  raccoonKeeperAction: (action, body = {}) => request('/api/raccoon/keeper', {
+    method: 'POST', body: { action, ...body }, timeout: 120000,
+  }),
   // magpie 网关自身可观测数据：overview|quotas|usage|requests|mcp|trace|statusline
   magpieGateway: (what, opts = {}) => {
     const qs = new URLSearchParams({ what, ...opts }).toString()

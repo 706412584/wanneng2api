@@ -91,6 +91,105 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   // 内核「一账号一行」：单账号时 accounts 只有一项，界面照旧显示一组额度；
   // 多账号时上方显示合计，下方按账号分列。
   const quotaAccounts = data?.quota?.accounts || []
+  // 小浣熊：token 只有 30 天，带密码的账号由壳本地保存密码并在到期前续期
+  const keeperSupported = (plugin.providers || []).includes('raccoon')
+  // 支持 JSON 导入/导出的 provider（带密码的小浣熊账号导入时自动进入保活）
+  const transferSupported = ['raccoon', 'aws-quick'].includes(provider)
+  const [transferText, setTransferText] = useState('')
+  const [transferBusy, setTransferBusy] = useState('')
+  const [transferPasswords, setTransferPasswords] = useState(false)
+  const [keeper, setKeeper] = useState(null)
+  const [keeperError, setKeeperError] = useState(null)
+  const [keeperText, setKeeperText] = useState('')
+  const [keeperBusy, setKeeperBusy] = useState('')
+  const [keeperPasswordFor, setKeeperPasswordFor] = useState('')
+  const [keeperPassword, setKeeperPassword] = useState('')
+
+  const loadKeeper = async () => {
+    try {
+      setKeeper(await api.raccoonKeeper())
+      setKeeperError(null)
+    } catch (e) { setKeeperError(e) }
+  }
+
+  useEffect(() => {
+    if (tab === 'keeper' && keeperSupported) loadKeeper()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, keeperSupported])
+
+  const keeperAction = async (label, action, body = {}) => {
+    if (keeperBusy) return
+    setKeeperBusy(action)
+    try {
+      const result = await api.raccoonKeeperAction(action, body)
+      setKeeper(result)
+      setKeeperError(null)
+      return result
+    } catch (e) {
+      setKeeperError(e)
+      toast(`${label}失败：${e.message}`, 'err')
+      return null
+    } finally { setKeeperBusy('') }
+  }
+
+  const importKeeper = async () => {
+    if (!keeperText.trim()) return
+    const result = await keeperAction('导入保活账号', 'import', { text: keeperText })
+    if (result) {
+      setKeeperText('')
+      toast(`已保存 ${result.imported.length} 个账号的密码，剩余不足 7 天时自动续期`)
+    }
+  }
+
+  const removeKeeper = async (account) => {
+    if (!await confirm(`移除 ${account.phone} 的保活记录？\n\n只删除壳本地的密码，不删除 magpie 里的账号；该账号到期后需要重新登录。`, {
+      title: '移除保活账号', danger: true, okText: '移除',
+    })) return
+    await keeperAction('移除保活账号', 'remove', { id: account.id })
+  }
+
+  const importAccounts = async () => {
+    if (!transferText.trim() || transferBusy) return
+    setTransferBusy('import')
+    try {
+      const result = await api.magpieAccountsImport(provider, transferText)
+      const added = result.imported || []
+      const keepalive = added.filter((row) => row.keepalive).length
+      toast(`已导入 ${added.length} 个账号${keepalive ? `，${keepalive} 个已保存密码自动保活` : ''}`)
+      setTransferText('')
+      refresh()
+      // magpie 按 mtime 重读账号文件，稍后再拉一次避免刚写完的账号还没出现
+      setTimeout(refresh, 800)
+      onChanged?.()
+      if (keeperSupported) loadKeeper()
+    } catch (e) { toast(`导入失败：${e.message}`, 'err') }
+    finally { setTransferBusy('') }
+  }
+
+  const exportAccounts = async () => {
+    if (transferBusy) return
+    setTransferBusy('export')
+    try {
+      const data = await api.magpieAccountsExport(provider, keeperSupported && transferPasswords)
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${provider}-accounts-${todayCN()}.json`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 10000)
+      toast(`已导出 ${(data.accounts || data.credentials || []).length} 个账号`)
+    } catch (e) { toast(`导出失败：${e.message}`, 'err') }
+    finally { setTransferBusy('') }
+  }
+
+  const saveKeeperPassword = async (account) => {
+    if (keeperPassword.length < 6) { toast('密码至少 6 位', 'err'); return }
+    const result = await keeperAction('保存密码', 'password', { id: account.id, password: keeperPassword })
+    if (result) { setKeeperPassword(''); setKeeperPasswordFor(''); toast('密码已加密保存') }
+  }
 
   const request = (action, body = {}) => api.magpiePluginAction(plugin.package, provider, action, body)
   const refresh = async () => {
@@ -400,6 +499,8 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
             ...(data?.quota?.available || data?.quota?.error ? [['quota', '额度']] : []),
             // 只有内核报告支持签到时才出现，避免无签到能力的插件露出空页
             ...(data?.checkin?.supported ? [['checkin', '签到']] : []),
+            // 小浣熊 token 只有 30 天：提供带密码账号的本地保活
+            ...(keeperSupported ? [['keeper', '保活']] : []),
             ['options', '插件选项'],
           ].map(([id, label]) => (
             <button
@@ -430,6 +531,51 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
                   </div>
                 </article>)}
               </div>
+              {transferSupported && <div className="plugin-login-section">
+                <h3>导入 / 导出 JSON</h3>
+                <p className="sub">
+                  {provider === 'raccoon'
+                    ? '支持小浣熊账号导出文件；带手机号和密码的账号会自动保存密码，剩余不足 7 天时自动续期。'
+                    : '支持 Amazon Quick 账号导出文件；导入后会写入 magpie 读取的账号数据，不修改内核。'}
+                </p>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+                  <input
+                    type="file"
+                    accept=".json,application/json,text/plain"
+                    disabled={!!transferBusy}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0]
+                      if (!file) return
+                      if (file.size > 2 * 1024 * 1024) { toast('文件过大，不像是账号导出', 'err'); return }
+                      setTransferText(await file.text())
+                      e.target.value = ''
+                    }}
+                  />
+                  <span style={{ flex: 1 }} />
+                  {keeperSupported && <label className="check-row" title="导出文件将包含明文密码，请妥善保管">
+                    <input type="checkbox" checked={transferPasswords} onChange={(e) => setTransferPasswords(e.target.checked)} />
+                    导出含密码
+                  </label>}
+                  <button className="btn" disabled={!!transferBusy} onClick={exportAccounts}>
+                    {transferBusy === 'export' ? '导出中…' : '导出 JSON'}
+                  </button>
+                </div>
+                <textarea
+                  className="input"
+                  rows={4}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder="粘贴账号导出 JSON，或使用上方选择文件"
+                  value={transferText}
+                  disabled={!!transferBusy}
+                  onChange={(e) => setTransferText(e.target.value)}
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
+                  <button className="btn primary" disabled={!!transferBusy || !transferText.trim()} onClick={importAccounts}>
+                    {transferBusy === 'import' ? '导入中…' : '导入并添加'}
+                  </button>
+                </div>
+              </div>}
               <div className="plugin-login-section">
                 <h3>{flow?.user ? '重新登录账号' : '添加账号'}</h3>
                 {!flow || flow.state === 'choose' || ['failed', 'canceled', 'done'].includes(flow.state) ? <>
@@ -536,6 +682,88 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
                 </div>
               )}
               <p className="sub" style={{ marginTop: 14 }}>签到由内核插件执行，等同于在该服务的官方客户端签到。每日自动签到开关在内核的用量设置里。</p>
+            </>}
+            {tab === 'keeper' && <>
+              <div className="plugin-manager-section-title">
+                <h3>账号保活</h3>
+                <span className="sub">{keeper?.accounts?.length || 0} 个带密码的账号</span>
+              </div>
+              <p className="sub" style={{ marginBottom: 12 }}>
+                小浣熊的令牌只有 30 天，刷新接口不会延长。把带手机号和密码的账号导出 JSON 保存在这里，
+                壳会在剩余不足 7 天时用密码重新登录并更新 magpie 读取的账号数据；不修改 magpie 程序或插件。
+                密码用本机密钥加密保存在壳的数据目录，不会返回给界面。
+              </p>
+              {keeperError && <div className="plugin-manager-error" role="alert">{keeperError.message}</div>}
+              <div className="field">
+                <label htmlFor="keeper-import">导入带密码的账号导出 JSON</label>
+                <textarea
+                  id="keeper-import"
+                  className="input"
+                  rows={4}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder='粘贴小浣熊账号导出内容，例如 {"phone":"138…","password":"…","access_token":"…"}；也支持 {credentials:[…]}'
+                  value={keeperText}
+                  disabled={!!keeperBusy}
+                  onChange={(e) => setKeeperText(e.target.value)}
+                />
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
+                  <input
+                    type="file"
+                    accept=".json,application/json,text/plain"
+                    disabled={!!keeperBusy}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0]
+                      if (!file) return
+                      if (file.size > 2 * 1024 * 1024) { toast('文件过大，不像是账号导出', 'err'); return }
+                      setKeeperText(await file.text())
+                      e.target.value = ''
+                    }}
+                  />
+                  <span style={{ flex: 1 }} />
+                  <button className="btn primary" disabled={!!keeperBusy || !keeperText.trim()} onClick={importKeeper}>
+                    {keeperBusy === 'import' ? '正在登录并保存…' : '导入并保存密码'}
+                  </button>
+                </div>
+              </div>
+              {!!(keeper?.accounts || []).length && <div className="plugin-account-list" style={{ marginTop: 18 }}>
+                {keeper.accounts.map((account) => <article className="plugin-account" key={account.id}>
+                  <div className="plugin-account-info">
+                    <b>{account.phone || account.accountId}</b>
+                    <span className="sub mono">{account.accountId}</span>
+                    <span className="sub">
+                      {account.expiresAt
+                        ? `到期 ${resetText(account.expiresAt)}${account.daysLeft !== null ? `（剩 ${account.daysLeft} 天）` : ''}`
+                        : '尚未记录到期时间'}
+                      {account.lastError ? ` · 上次续期失败：${account.lastError}` : ''}
+                    </span>
+                  </div>
+                  <span className={`badge ${account.enabled ? (account.lastError ? 'orange' : 'green') : 'gray'}`}>
+                    {account.enabled ? (account.lastError ? '续期失败' : '保活中') : '已停用'}
+                  </span>
+                  <div className="plugin-account-actions">
+                    <button className="btn sm primary" disabled={!!keeperBusy} onClick={() => keeperAction('续期', 'renew', { id: account.id })}>
+                      {keeperBusy === 'renew' ? '续期中…' : '立即续期'}
+                    </button>
+                    <button className="btn sm" disabled={!!keeperBusy} onClick={() => keeperAction('切换状态', 'toggle', { id: account.id, enabled: !account.enabled })}>
+                      {account.enabled ? '停用' : '启用'}
+                    </button>
+                    <button className="btn sm ghost" disabled={!!keeperBusy}
+                      onClick={() => { setKeeperPasswordFor(keeperPasswordFor === account.id ? '' : account.id); setKeeperPassword('') }}>
+                      改密码
+                    </button>
+                    <button className="btn sm ghost" disabled={!!keeperBusy} onClick={() => removeKeeper(account)}>移除</button>
+                  </div>
+                  {keeperPasswordFor === account.id && <div style={{ flexBasis: '100%', display: 'flex', gap: 8, marginTop: 8 }}>
+                    <input className="input" type="password" autoComplete="new-password" placeholder="新的登录密码"
+                      value={keeperPassword} disabled={!!keeperBusy} onChange={(e) => setKeeperPassword(e.target.value)} />
+                    <button className="btn sm primary" disabled={!!keeperBusy} onClick={() => saveKeeperPassword(account)}>保存密码</button>
+                  </div>}
+                </article>)}
+              </div>}
+              <p className="sub" style={{ marginTop: 14 }}>
+                自动续期在壳启动后每 6 小时检查一次；账号密码变更后请在这里更新，否则续期会失败。
+              </p>
             </>}
             {tab === 'options' && <>
               <div className="plugin-manager-section-title"><h3>插件选项</h3><span className="sub">由插件定义</span></div>

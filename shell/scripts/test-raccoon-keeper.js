@@ -1,0 +1,174 @@
+'use strict';
+// 小浣熊账号保活回归：本地加密、导入、续期、列表脱敏。只用临时目录与桩。
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const { RaccoonKeeper, encryptCredential } = require('../src/raccoon-keeper');
+const { ApiServer } = require('../src/api-server');
+
+const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+const jwt = ({ sub = 'pu-test-account', exp = Math.floor(Date.now() / 1000) + 30 * 86400 } = {}) =>
+  `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub, exp })}.sig`;
+
+function loginResponse(access, expiresAtSec) {
+  return {
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ code: 'OK', data: { access_token: access, token_type: 'bearer', expires_at: expiresAtSec } }),
+  };
+}
+
+function decryptCredential(blob) {
+  const raw = Buffer.from(blob, 'base64');
+  const iv = raw.subarray(0, 16);
+  const data = raw.subarray(16);
+  const d = crypto.createDecipheriv('aes-128-cfb', Buffer.from('senseraccoon2023'), iv);
+  return Buffer.concat([d.update(data), d.final()]).toString('utf8');
+}
+
+async function main() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w2a-raccoon-keeper-'));
+  const dataDir = path.join(root, 'data');
+  const magpieDir = path.join(root, 'magpie');
+  fs.mkdirSync(magpieDir, { recursive: true });
+  fs.writeFileSync(path.join(magpieDir, 'plugin-auth.json'), JSON.stringify({ raccoon: { type: 'oauth', accountId: 'old', access: 'x', expires: 1 } }, null, 2));
+  fs.writeFileSync(path.join(magpieDir, 'logins.json'), '[]');
+
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return loginResponse(jwt(), Math.floor(Date.now() / 1000) + 30 * 86400);
+  };
+  const keeper = new RaccoonKeeper({ dataDir, magpieDir, fetchImpl });
+  try {
+    const future = Math.floor(Date.now() / 1000) + 20 * 86400;
+    const access = jwt();
+    const result = await keeper.importText(JSON.stringify({
+      phone: '15140262743', password: 'Yy.123456', uid: 'pu-test-account',
+      access_token: access, expires_at: future,
+    }));
+    assert.equal(result.imported.length, 1);
+    assert.equal(result.imported[0].created, true);
+
+    const auths = JSON.parse(fs.readFileSync(path.join(magpieDir, 'plugin-auth.json'), 'utf8'));
+    const entry = Object.entries(auths).find(([home]) => home.startsWith('raccoon#'));
+    assert.ok(entry, '导入后应创建小浣熊账号');
+    assert.equal(entry[1].access, access);
+    assert.equal(entry[1].phone, '151****2743', '手机号应脱敏存储');
+    assert.equal(entry[1].expires, future * 1000);
+    const logins = JSON.parse(fs.readFileSync(path.join(magpieDir, 'logins.json'), 'utf8'));
+    assert.equal(logins.filter((row) => row.agent === 'plugin:raccoon').length, 1);
+
+    const raw = fs.readFileSync(path.join(dataDir, 'raccoon-keeper.json'), 'utf8');
+    assert.ok(!raw.includes('Yy.123456'), '保活文件不能出现明文密码');
+
+    const list = keeper.list();
+    assert.equal(list.accounts.length, 1);
+    assert.equal(list.accounts[0].phone, '151****2743');
+    assert.ok(!('password' in list.accounts[0]) && !('passwordEnc' in list.accounts[0]), '列表不能返回密码');
+    assert.ok(!('loginPhone' in list.accounts[0]), '列表不能返回完整手机号');
+
+    // 续期：桩返回新令牌，账号文件与记录都要更新
+    const newAccess = jwt({ exp: Math.floor(Date.now() / 1000) + 40 * 86400 });
+    fetchImpl.calls = calls;
+    const renewer = new RaccoonKeeper({
+      dataDir, magpieDir,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, body: JSON.parse(init.body) });
+        return loginResponse(newAccess, Math.floor(Date.now() / 1000) + 40 * 86400);
+      },
+    });
+    const renewed = await renewer.renew(list.accounts[0].id);
+    assert.equal(renewed.ok, true);
+    const after = JSON.parse(fs.readFileSync(path.join(magpieDir, 'plugin-auth.json'), 'utf8'));
+    const updated = Object.entries(after).find(([home]) => home.startsWith('raccoon#'));
+    assert.equal(updated[1].access, newAccess, '续期后应写入新令牌');
+    assert.ok(updated[1].expires > future * 1000, '到期时间应延长');
+    assert.equal(decryptCredential(calls.at(-1).body.password), 'Yy.123456', '登录请求应携带解密后的密码');
+    assert.equal(decryptCredential(calls.at(-1).body.phone), '15140262743');
+
+    // 再次导入同一账号：更新而不是新建
+    const again = await renewer.importText(JSON.stringify({
+      phone: '15140262743', password: 'Yy.123456', uid: 'pu-test-account',
+      access_token: newAccess, expires_at: Math.floor(Date.now() / 1000) + 40 * 86400,
+    }));
+    assert.equal(again.imported[0].created, false);
+    assert.equal(again.accounts.length, 1, '同一账号不能重复添加');
+    const logins2 = JSON.parse(fs.readFileSync(path.join(magpieDir, 'logins.json'), 'utf8'));
+    assert.equal(logins2.filter((row) => row.agent === 'plugin:raccoon').length, 1);
+
+    // 只有 token 的账号也能导入，但不进入保活记录
+    const tokenOnlyUid = 'pu-token-only';
+    const tokenOnly = await renewer.importText(JSON.stringify({
+      phone: '13900001111', uid: tokenOnlyUid,
+      access_token: jwt({ sub: tokenOnlyUid }), expires_at: Math.floor(Date.now() / 1000) + 20 * 86400,
+    }));
+    assert.equal(tokenOnly.imported[0].keepalive, false);
+    assert.equal(tokenOnly.accounts.length, 1, '无密码账号不应新增保活记录');
+    const tokenAuths = JSON.parse(fs.readFileSync(path.join(magpieDir, 'plugin-auth.json'), 'utf8'));
+    assert.ok(Object.entries(tokenAuths).some(([home, entry]) => home.startsWith('raccoon') && entry.uid === tokenOnlyUid), '无密码账号仍要写入 magpie');
+
+    // 导出：默认不带密码，显式要求才解密
+    const exported = renewer.exportRows().find((row) => row.uid === 'pu-test-account');
+    assert.ok(exported && !('password' in exported), '默认导出不能带密码');
+    const exportedPw = renewer.exportRows({ includePasswords: true }).find((row) => row.uid === 'pu-test-account');
+    assert.equal(exportedPw.password, 'Yy.123456');
+
+    // 巡检：剩余充足时不登录；剩余不足 7 天时自动续期
+    const before = calls.length;
+    await renewer._tick();
+    assert.equal(calls.length, before, '剩余超过 7 天不应重复登录');
+    const file = path.join(dataDir, 'raccoon-keeper.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    data.accounts[0].lastTokenExpires = Date.now() + 2 * 86400 * 1000;
+    fs.writeFileSync(file, JSON.stringify(data, null, 2));
+    await renewer._tick();
+    assert.equal(calls.length, before + 1, '剩余不足 7 天应自动续期');
+
+    // 改密码：保存后登录请求使用新密码
+    const id = renewer.list().accounts[0].id;
+    await renewer.setPassword(id, 'NewPass123!');
+    await renewer.renew(id);
+    assert.equal(decryptCredential(calls.at(-1).body.password), 'NewPass123!');
+
+    // 凭据格式错误给出明确提示
+    await assert.rejects(() => renewer.importText('not-json'), /不是合法 JSON/);
+    await assert.rejects(() => renewer.importText(JSON.stringify({ phone: '15140262743', password: '' })), /没有找到可导入/);
+
+    // 管理 API：列表、启停、拒绝未知操作
+    const api = new ApiServer({
+      store: { dataDir, getPlatform: () => null },
+      manager: {}, updater: {},
+      aliasSync: { start() {}, request() {}, close: async () => {} },
+      raccoonKeeper: renewer,
+    });
+    await api.listen('127.0.0.1:0');
+    const base = `http://127.0.0.1:${api.server.address().port}`;
+    try {
+      const listed = await (await fetch(`${base}/api/raccoon/keeper`)).json();
+      assert.equal(listed.accounts.length, 1);
+      assert.ok(!JSON.stringify(listed).includes('Yy.123456') && !JSON.stringify(listed).includes('NewPass123!'), '接口不能回传密码');
+      const toggled = await (await fetch(`${base}/api/raccoon/keeper`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'toggle', id: listed.accounts[0].id, enabled: false }),
+      })).json();
+      assert.equal(toggled.accounts[0].enabled, false);
+      const bad = await fetch(`${base}/api/raccoon/keeper`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'unknown' }),
+      });
+      assert.equal(bad.status, 400);
+    } finally {
+      await api.close();
+    }
+
+    console.log('PASS 小浣熊保活：密码加密落盘、导入/更新账号、到期续期、列表脱敏、巡检、改密与管理 API');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+main().catch((e) => { console.error(e); process.exitCode = 1; });

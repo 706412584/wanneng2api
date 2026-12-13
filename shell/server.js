@@ -65,6 +65,7 @@ async function main() {
     updater,
     store,
     tunnelManager,
+    logger: log,
     openExternal: (url) => {
       // 无 Electron：交给系统默认浏览器打开
       const cmd = process.platform === 'win32' ? `start "" "${url}"` : `xdg-open "${url}"`;
@@ -73,6 +74,7 @@ async function main() {
   });
   await api.listen(`${HOST}:${PORT}`);
   api.startAliasSync();
+  api.startRaccoonKeeper();
 
   // 同一个端口托管 UI：/api/* 走 Manager API，其余走静态文件。
   // ApiServer 已经监听在该端口上，静态资源由它的 404 分支兜底会更简单，

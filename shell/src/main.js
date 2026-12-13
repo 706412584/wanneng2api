@@ -466,7 +466,7 @@ app.whenReady().then(async () => {
     return;
   }
   api = new ApiServer({
-    manager, updater, store, tunnelManager,
+    manager, updater, store, tunnelManager, logger,
     openExternal: (u) => shell.openExternal(u),
     // 设置保存后：代理可能变了要重新下发；防休眠开关要立即生效
     onSettingsSaved: () => {
@@ -486,6 +486,7 @@ app.whenReady().then(async () => {
     const addr = await api.listen(listen);
     if (quitting) return;
     api.startAliasSync();
+    api.startRaccoonKeeper();
     logger.info(`Manager API listening on ${addr.address}:${addr.port}`);
   } catch (e) {
     dialog.showErrorBox('端口冲突', `Manager API ${listen} 启动失败: ${e.message}`);

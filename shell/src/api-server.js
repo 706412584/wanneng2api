@@ -142,6 +142,30 @@ class ApiServer {
       gatewayPanel: this.gatewayPanel,
     });
     this.aliasStatusListener = null;
+    // 小浣熊账号保活：首次用到或壳启动时创建（见 startRaccoonKeeper）
+    this.raccoonKeeper = deps.raccoonKeeper || null;
+  }
+
+  _raccoonKeeper() {
+    if (this.raccoonKeeper) return this.raccoonKeeper;
+    const dataDir = this.deps.store && this.deps.store.dataDir;
+    if (!dataDir) throw new Error('缺少数据目录，无法保存保活凭据');
+    const { RaccoonKeeper } = require('./raccoon-keeper');
+    this.raccoonKeeper = new RaccoonKeeper({
+      dataDir,
+      logger: {
+        info: (m) => this.deps.logger && this.deps.logger.info && this.deps.logger.info(m),
+        warn: (m) => this.deps.logger && this.deps.logger.warn && this.deps.logger.warn(m),
+        error: (m) => this.deps.logger && this.deps.logger.error && this.deps.logger.error(m),
+      },
+    });
+    return this.raccoonKeeper;
+  }
+
+  /** 壳启动后调用：登记定时续期（失败不影响 Manager API） */
+  startRaccoonKeeper() {
+    try { this._raccoonKeeper().start(); }
+    catch (e) { if (this.deps.logger && this.deps.logger.warn) this.deps.logger.warn(`[raccoon-keeper] 启动失败: ${e.message}`); }
   }
 
   startAliasSync() {
@@ -341,6 +365,7 @@ class ApiServer {
       this.deps.manager.removeListener('status', this.aliasStatusListener);
       this.aliasStatusListener = null;
     }
+    if (this.raccoonKeeper) this.raccoonKeeper.stop();
     if (this.aliasSync) await this.aliasSync.close();
     if (this.server) {
       const closed = new Promise((resolve) => this.server.close(resolve));
@@ -608,6 +633,49 @@ class ApiServer {
       const r = await magpie.removePlugin(bin, target);
       if (r.ok) this.aliasSync.request('plugin-remove', { refresh: true });
       return { ok: r.ok, removed: target, stdout: r.stdout, stderr: r.stderr, __code: r.ok ? 200 : 400 };
+    }
+
+    // ── 小浣熊账号保活 ──
+    // 密码只加密保存在壳自己的数据目录；续期成功后只更新 magpie 自己
+    // 会读取的账号数据文件，不修改内核程序或插件。
+    if (parts[1] === 'raccoon' && parts[2] === 'keeper') {
+      const keeper = this._raccoonKeeper();
+      if (method === 'GET') return keeper.list();
+      if (method === 'POST') {
+        const action = body && body.action;
+        if (action === 'import') return await keeper.importText(body.text);
+        if (action === 'renew') return await keeper.renew(body.id);
+        if (action === 'remove') return keeper.remove(body.id);
+        if (action === 'toggle') return keeper.setEnabled(body.id, !!body.enabled);
+        if (action === 'password') return await keeper.setPassword(body.id, body.password);
+        throw new Error('不支持的小浣熊保活操作');
+      }
+    }
+
+    // ── 插件账号 JSON 导入/导出（小浣熊 / Amazon Quick）──
+    if (parts[1] === 'magpie' && parts[2] === 'accounts' && parts[3] === 'export' && method === 'GET') {
+      const transfer = require('./account-transfer');
+      const provider = transfer.normalizeProvider(u.searchParams.get('provider'));
+      const keeper = provider === 'raccoon' ? this._raccoonKeeper() : null;
+      return transfer.exportAccounts({
+        provider,
+        magpieDir: keeper ? keeper.configDir() : require('./magpie-adapter').magpieConfigDir(),
+        keeper,
+        includePasswords: u.searchParams.get('passwords') === '1',
+      });
+    }
+    if (parts[1] === 'magpie' && parts[2] === 'accounts' && parts[3] === 'import' && method === 'POST') {
+      const transfer = require('./account-transfer');
+      const provider = transfer.normalizeProvider(body && body.provider);
+      const text = body && body.text;
+      if (typeof text !== 'string' || !text.trim()) throw new Error('缺少账号文件内容');
+      const keeper = provider === 'raccoon' ? this._raccoonKeeper() : null;
+      return await transfer.importAccounts({
+        provider,
+        text,
+        magpieDir: keeper ? keeper.configDir() : require('./magpie-adapter').magpieConfigDir(),
+        keeper,
+      });
     }
 
     // GET /api/magpie/login/methods?provider=x —— 该 provider 支持的登录方式
