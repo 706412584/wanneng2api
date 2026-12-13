@@ -104,6 +104,26 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   const [keeperBusy, setKeeperBusy] = useState('')
   const [keeperPasswordFor, setKeeperPasswordFor] = useState('')
   const [keeperPassword, setKeeperPassword] = useState('')
+  // 小浣熊每日积分自动领取（壳内 WebView；按账号记录进行中状态）
+  const [claimBusy, setClaimBusy] = useState('')
+
+  /** 打开壳内领取窗：先取该账号的可用 token，再交给 Electron IPC */
+  const openClaimWindow = async (account) => {
+    if (claimBusy) return
+    setClaimBusy(account.key)
+    try {
+      const id = account.user || account.key
+      const r = await api.raccoonClaimToken(id)
+      if (!r?.token) throw new Error(r?.error || '没有可用登录态')
+      const shell = window.wannengShell
+      if (!shell?.openRaccoonClaim) throw new Error('此管理台不支持自动领取，请使用桌面壳')
+      const opened = await shell.openRaccoonClaim(r.token, r.phone || '')
+      if (!opened?.ok) throw new Error(opened?.error || '领取窗口打开失败')
+      toast('领取窗口已打开：滑块自动通过则几秒完成，弹出滑块请拖一下')
+    } catch (e) {
+      toast(`自动领取失败：${e.message}`, 'err')
+    } finally { setClaimBusy('') }
+  }
 
   const loadKeeper = async () => {
     try {
@@ -662,14 +682,20 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
               <div className="plugin-checkin-list">
                 {data.checkin.accounts.map((account) => {
                   const state = checkinState(account)
+                  const needsClaim = account.outcome === 'captcha'
                   return <article className="plugin-checkin" key={account.key}>
                     <div className="plugin-checkin-info">
                       <b>{account.user || account.key}</b>
-                      <span className={state.done ? 'badge green' : 'badge gray'}>{state.text}</span>
+                      <span className={state.done ? 'badge green' : needsClaim ? 'badge orange' : 'badge gray'}>{state.text}</span>
                     </div>
                     <button className="btn sm primary" disabled={!!checkinBusy || state.done || working} onClick={() => doCheckin(account)}>
                       {checkinBusy === account.key ? '签到中…' : state.done ? '已签到' : '立即签到'}
                     </button>
+                    {needsClaim && isDesktop && (
+                      <button className="btn sm" disabled={!!claimBusy || working} onClick={() => openClaimWindow(account)}>
+                        {claimBusy === account.key ? '领取中…' : '自动领取'}
+                      </button>
+                    )}
                   </article>
                 })}
               </div>
@@ -681,7 +707,10 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
                   </button>
                 </div>
               )}
-              <p className="sub" style={{ marginTop: 14 }}>签到由内核插件执行，等同于在该服务的官方客户端签到。每日自动签到开关在内核的用量设置里。</p>
+              <p className="sub" style={{ marginTop: 14 }}>
+                签到由内核插件执行，等同于在该服务的官方客户端签到。每日自动签到开关在内核的用量设置里。
+                {keeperSupported && ' 小浣熊 2026-12-09 起改为手动领取：待领取账号点「自动领取」，由壳内窗口完成官方滑块验证并领取；真出滑块时拖一下即可。'}
+              </p>
             </>}
             {tab === 'keeper' && <>
               <div className="plugin-manager-section-title">

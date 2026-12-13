@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld('wannengShell', {
   // 登录页：system = 系统默认浏览器；incognito = 壳内无痕窗口（独立
   // session 分区、不落盘、关闭即清）。返回 {ok, mode} 或 {ok:false, error}。
   openLogin: (url, mode = 'system') => ipcRenderer.invoke('login:open', { url, mode }),
+  // 小浣熊每日积分自动领取窗（同源官方滑块，壳内一次性 session）
+  openRaccoonClaim: (token, phone) => ipcRenderer.invoke('raccoon:claim', { token, phone }),
   // 最大化状态变化时回调，按钮图标要跟着切换
   onMaximizeChange: (cb) => {
     const handler = (_e, v) => cb(v)

@@ -158,6 +158,16 @@ function setupWindowControls() {
     if (!okSource) return { ok: false, error: '来源不允许' };
     return openLoginPage(url, mode);
   });
+  // 小浣熊每日积分自动领取：参数只接受壳自己的对象，不接受任意 URL。
+  ipcMain.handle('raccoon:claim', (e, { token, phone } = {}) => {
+    const from = e?.senderFrame?.url || '';
+    const okSource = /^http:\/\/127\.0\.0\.1:(17800|5173)\//.test(from) || /^file:\/\//.test(from);
+    if (!okSource) return { ok: false, error: '来源不允许' };
+    if (typeof token !== 'string' || token.length < 20 || !/^[A-Za-z0-9._-]+$/.test(token)) {
+      return { ok: false, error: 'token 无效' };
+    }
+    return openRaccoonClaimWindow({ token, phone });
+  });
 }
 
 /**
@@ -214,6 +224,84 @@ function openLoginPage(url, mode) {
     });
     win.loadURL(target.href).catch(() => {});
     return { ok: true, mode: 'incognito' };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+// ── 小浣熊每日积分自动领取窗 ──
+// 一次性内存 session：拦截该 session 的 https，把壳生成的领取页挂到
+// https://www.xiaohuanxiong.com/__wanneng-claim 上。页面与站点同源，
+// prepare/claim 的 fetch 不受 CORS 限制；其余 https 请求照常透传。
+// 滑块由阿里云官方 SDK 在页面里完成（多数无感通过），壳不代答验证码。
+const claimWindows = new Set();
+const CLAIM_PAGE_PATH = '/__wanneng-claim';
+// 站点用裸域：本机网络下 www 子域被火山 WAF 403（X-TT-System-Error: 3），
+// 裸域正常（与上游插件 #2429 的部分网络相反，两域都是官方入口）。
+const CLAIM_ORIGIN = 'https://xiaohuanxiong.com';
+
+function openRaccoonClaimWindow({ token, phone }) {
+  if (typeof token !== 'string' || !token.trim()) return { ok: false, error: '账号没有可用 token，请先续期或登录' };
+  if (claimWindows.size >= 3) return { ok: false, error: '已有多个领取窗口在运行' };
+  try {
+    const { session } = require('electron');
+    const { claimPageHtml } = require('./raccoon-claim-page');
+    const part = 'raccoon-claim-' + Date.now();
+    const ses = session.fromPartition(part);
+
+    const html = claimPageHtml({ token });
+    // 只拦截这一个路径；其它请求走真实网络。fetch 透传时保留全部头与体。
+    const net = require('electron').net;
+    ses.protocol.handle('https', (request) => {
+      const url = new URL(request.url);
+      if (url.hostname === 'xiaohuanxiong.com' && url.pathname === CLAIM_PAGE_PATH) {
+        return new Response(html, {
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      }
+      return net.fetch(request);
+    });
+
+    const win = new BrowserWindow({
+      width: 470,
+      height: 600,
+      title: `小浣熊每日积分${phone ? ` · ${phone}` : ''}`,
+      show: true,
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: {
+        partition: part,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+    win.setMenuBarVisibility(false);
+    claimWindows.add(win);
+
+    // 真出滑块需要人拖时页面会提示；窗口默认可见，用户可以直接操作。
+    win.webContents.setWindowOpenHandler(({ url: next }) => {
+      if (/^https?:/i.test(next)) shell.openExternal(next);
+      return { action: 'deny' };
+    });
+    // 只允许在这个一次性 session 内导航；页面自身不含任何跳转。
+    win.webContents.on('will-navigate', (ev, next) => {
+      try {
+        const u = new URL(String(next || ''));
+        if (u.origin !== CLAIM_ORIGIN || u.pathname !== CLAIM_PAGE_PATH) ev.preventDefault();
+      } catch { ev.preventDefault(); }
+    });
+
+    win.on('closed', () => {
+      claimWindows.delete(win);
+      try { ses.protocol.unhandle('https'); } catch { /* 已销毁 */ }
+      try { ses.clearStorageData(); } catch { /* 已销毁 */ }
+    });
+
+    win.loadURL(CLAIM_ORIGIN + CLAIM_PAGE_PATH).catch((e) => {
+      shellLog('warn', `[raccoon-claim] 领取页加载失败: ${e.message}`);
+    });
+    return { ok: true };
   } catch (e) {
     return { ok: false, error: e.message };
   }

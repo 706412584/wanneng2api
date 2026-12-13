@@ -648,6 +648,14 @@ class ApiServer {
         if (action === 'remove') return keeper.remove(body.id);
         if (action === 'toggle') return keeper.setEnabled(body.id, !!body.enabled);
         if (action === 'password') return await keeper.setPassword(body.id, body.password);
+        if (action === 'claim-token') {
+          // 自动领取窗需要该账号当前可用的 access token。
+          // 只从 magpie 自己的账号数据里取，验签与有效期都按现状；过期的
+          // 令牌让前端先走保活续期，而不是发一把死钥匙给领取页。
+          const account = keeper.claimTokenFor(body.id);
+          if (!account) throw new Error('未找到该账号的可用登录态，请先续期或重新登录');
+          return { ok: true, ...account };
+        }
         throw new Error('不支持的小浣熊保活操作');
       }
     }

@@ -288,6 +288,10 @@ export const api = new Proxy({
   },
   // 小浣熊账号保活：密码只保存在壳本地（加密），到期前用密码重新登录
   raccoonKeeper: () => request('/api/raccoon/keeper', { timeout: 20000 }),
+  // 小浣熊每日积分自动领取（壳内 WebView 跑官方滑块；浏览器模式不支持）
+  raccoonClaimToken: (id) => request('/api/raccoon/keeper', {
+    method: 'POST', body: { action: 'claim-token', id }, timeout: 30000,
+  }),
   raccoonKeeperAction: (action, body = {}) => request('/api/raccoon/keeper', {
     method: 'POST', body: { action, ...body }, timeout: 120000,
   }),

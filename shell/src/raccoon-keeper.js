@@ -287,6 +287,30 @@ class RaccoonKeeper {
     return rows;
   }
 
+  /**
+   * 取某账号当前可用的 access token（自动领取窗用）。
+   * id 可以是保活记录 id，也可以是 magpie 的 home / accountId。
+   * 令牌已过期时返回 null——领取页拿死钥匙没有意义，前端应先续期。
+   */
+  claimTokenFor(id) {
+    const records = this._read().accounts;
+    const row = records.find((item) => item.id === id || item.home === id
+      || (id && item.accountId === id) || (id && item.uid === id));
+    const dir = this._magpieDir();
+    const auths = magpieStore.readAuths(dir);
+    let entry = null;
+    if (row && row.home && auths[row.home]) entry = auths[row.home];
+    if (!entry) {
+      // 允许只存在于 magpie（未入保活）的账号
+      const hit = this._findMagpieEntryIn(auths, { uid: row && row.uid, accountId: id, phone: row && row.loginPhone });
+      if (hit) entry = hit.entry;
+    }
+    if (!entry || typeof entry.access !== 'string' || !entry.access) return null;
+    const expires = Number(entry.expires) || 0;
+    if (expires && expires <= Date.now() + 60_000) return null;
+    return { token: entry.access, phone: (row && row.phone) || entry.phone || '', accountId: entry.accountId || '' };
+  }
+
   async _loginAndApply(row) {
     const password = this._decryptSecret(row.passwordEnc);
     const login = await this._passwordLogin(row.loginPhone, password);

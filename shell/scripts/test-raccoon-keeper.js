@@ -138,6 +138,37 @@ async function main() {
     await assert.rejects(() => renewer.importText('not-json'), /不是合法 JSON/);
     await assert.rejects(() => renewer.importText(JSON.stringify({ phone: '15140262743', password: '' })), /没有找到可导入/);
 
+    // claimTokenFor：只给未过期的账号发领取用 token
+    const claimId = renewer.list().accounts[0].id;
+    const t1 = renewer.claimTokenFor(claimId);
+    assert.ok(t1 && t1.token === newAccess, '应返回 magpie 里的当前令牌');
+    const t2 = renewer.claimTokenFor('no-such-account');
+    assert.equal(t2, null);
+    {
+      const file2 = path.join(dataDir, 'raccoon-keeper.json');
+      const d2 = JSON.parse(fs.readFileSync(file2, 'utf8'));
+      const exp = d2.accounts[0].lastTokenExpires;
+      d2.accounts[0].lastTokenExpires = Date.now() + 1000;
+      fs.writeFileSync(file2, JSON.stringify(d2, null, 2));
+      // magpie 侧令牌仍在有效期：claimTokenFor 以 magpie 为准
+      assert.equal(renewer.claimTokenFor(claimId).token, newAccess);
+      d2.accounts[0].lastTokenExpires = exp;
+      fs.writeFileSync(file2, JSON.stringify(d2, null, 2));
+    }
+    {
+      // magpie 侧令牌过期 → 不发死钥匙（定位到该账号自己的 home，避免
+      // 误改 token-only 账号的条目）
+      const authFile2 = path.join(magpieDir, 'plugin-auth.json');
+      const a2 = JSON.parse(fs.readFileSync(authFile2, 'utf8'));
+      const myHome = Object.keys(a2).find((k) => a2[k] && a2[k].uid === 'pu-test-account');
+      const oldExpires = a2[myHome].expires;
+      a2[myHome].expires = Date.now() - 1000;
+      fs.writeFileSync(authFile2, JSON.stringify(a2, null, 2));
+      assert.equal(renewer.claimTokenFor(claimId), null, '过期令牌不应下发');
+      a2[myHome].expires = oldExpires;
+      fs.writeFileSync(authFile2, JSON.stringify(a2, null, 2));
+    }
+
     // 管理 API：列表、启停、拒绝未知操作
     const api = new ApiServer({
       store: { dataDir, getPlatform: () => null },
