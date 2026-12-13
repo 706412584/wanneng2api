@@ -311,6 +311,50 @@ class RaccoonKeeper {
     return { token: entry.access, phone: (row && row.phone) || entry.phone || '', accountId: entry.accountId || '' };
   }
 
+  /**
+   * 查某账号今天的每日积分是否已实际入账（界面签到的最终判据）。
+   * 插件自身的签到判定在小浣熊把每日积分改为手动领取后只读
+   * setting_info + bills；部分网络下 bills（www 域）恒被 WAF 403，插件
+   * 只能回落到「待领取」的提示。这里直接查账单流水：今天的
+   * daily_grant 存在即为已领取，界面不再被「待领取」误导。
+   * 读不到时如实返回 unknown，界面保持插件原状态。
+   */
+  async claimedToday(id) {
+    const account = this.claimTokenFor(id);
+    if (!account) return null;
+    try {
+      const res = await this._fetch(
+        `${this._claimApiBase()}/api/web/points/v2/bills?type=income&paging.limit=100&paging.offset=0`,
+        {
+          headers: {
+            Authorization: `Bearer ${account.token}`,
+            'X-Client-Platform': 'desktop-windows-x64',
+            'X-Client-Version': 'v1.0.0',
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(20_000),
+        },
+      );
+      if (!res.ok) return { state: 'unknown', reason: `HTTP ${res.status}` };
+      const payload = await res.json().catch(() => null);
+      const items = payload && payload.data && Array.isArray(payload.data.items) ? payload.data.items : null;
+      if (!items) return { state: 'unknown', reason: '账单格式不兼容' };
+      const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      const grant = items.find((x) => String(x && x.biz_type) === 'daily_grant'
+        && String(x.grant_at || x.created_at || '').slice(0, 10) === today);
+      return grant
+        ? { state: 'claimed', points: Math.floor(Number(grant.points) || 0), expireAt: grant.expire_at || '' }
+        : { state: 'claimable' };
+    } catch (e) {
+      return { state: 'unknown', reason: e.message };
+    }
+  }
+
+  /** 账单接口基址：默认裸域（本机网络下 www 的 bills 路径被 WAF 拦）。 */
+  _claimApiBase() {
+    return String(process.env.RACCOON_BILLS_BASE || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
+  }
+
   async _loginAndApply(row) {
     const password = this._decryptSecret(row.passwordEnc);
     const login = await this._passwordLogin(row.loginPhone, password);

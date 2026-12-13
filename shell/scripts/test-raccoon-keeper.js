@@ -169,6 +169,30 @@ async function main() {
       fs.writeFileSync(authFile2, JSON.stringify(a2, null, 2));
     }
 
+    // claimedToday：入账判定读账单流水（这里是 E2E 接口形状回归；
+    // 网络依赖的部分由实机验证覆盖）
+    {
+      const claimer = new RaccoonKeeper({
+        dataDir, magpieDir,
+        fetchImpl: async (url) => {
+          calls.push({ url });
+          return {
+            ok: true, status: 200,
+            json: async () => ({ code: 0, data: { items: [
+              { biz_type: 'daily_grant', points: 300, grant_at: new Date(Date.now() + 8 * 3600 * 1000).toISOString(), expire_at: '2099-01-01' },
+            ] } }),
+          };
+        },
+      });
+      const t = await claimer.claimedToday('no-such-account');
+      assert.equal(t, null, '没有登录态的账号应返回 null');
+      const id2 = renewer.list().accounts[0].id;
+      const claimed = await claimer.claimedToday(id2);
+      assert.equal(claimed.state, 'claimed', '今天的 daily_grant 存在应判为已领取');
+      assert.equal(claimed.points, 300);
+      assert.ok(calls.at(-1).url.includes('/points/v2/bills?type=income'), '应读收入流水');
+    }
+
     // 管理 API：列表、启停、拒绝未知操作
     const api = new ApiServer({
       store: { dataDir, getPlatform: () => null },

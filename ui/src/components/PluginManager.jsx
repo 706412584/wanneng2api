@@ -106,6 +106,28 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   const [keeperPassword, setKeeperPassword] = useState('')
   // 小浣熊每日积分自动领取（壳内 WebView；按账号记录进行中状态）
   const [claimBusy, setClaimBusy] = useState('')
+  // 插件报「待领取」但实际已入账的账号（签到判定的最终核对）
+  const [claimedToday, setClaimedToday] = useState({})
+
+  /** 待领取账号核对实际入账：避免 WAF 挡住插件读账单导致误报 */
+  const verifyClaimed = async (accounts) => {
+    if (!keeperSupported || !isDesktop) return
+    const next = {}
+    await Promise.all(accounts.map(async (a) => {
+      try {
+        const r = await api.raccoonClaimedToday(a.user || a.key)
+        if (r?.state) next[a.key] = r
+      } catch { /* 查不到就保持插件原状态 */ }
+    }))
+    setClaimedToday(next)
+  }
+
+  useEffect(() => {
+    if (tab !== 'checkin' || !keeperSupported) return
+    const pending = (data?.checkin?.accounts || []).filter((a) => a.outcome === 'captcha')
+    if (pending.length) verifyClaimed(pending)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, data?.checkin])
 
   /** 打开壳内领取窗：先取该账号的可用 token，再交给 Electron IPC */
   const openClaimWindow = async (account) => {
@@ -120,8 +142,46 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
       const opened = await shell.openRaccoonClaim(r.token, r.phone || '')
       if (!opened?.ok) throw new Error(opened?.error || '领取窗口打开失败')
       toast('领取窗口已打开：滑块自动通过则几秒完成，弹出滑块请拖一下')
+      // 领取在另一个窗口进行；用户拖完回来后这里把最新状态拉回来
+      setTimeout(refresh, 6000)
     } catch (e) {
       toast(`自动领取失败：${e.message}`, 'err')
+    } finally { setClaimBusy('') }
+  }
+
+  /** 一键自动领取：依次为所有待领取账号打开领取窗（壳一次只保留少量窗口，串行最稳） */
+  const claimAll = async () => {
+    if (claimBusy || working || checkinBusy) return
+    const pending = (data?.checkin?.accounts || []).filter((a) => a.outcome === 'captcha' && !claimedToday[a.key]?.state)
+    if (!pending.length) { toast('没有待领取的账号', 'ok'); return }
+    setClaimBusy('*')
+    let done = 0
+    try {
+      for (const account of pending) {
+        try {
+          const id = account.user || account.key
+          const r = await api.raccoonClaimToken(id)
+          if (!r?.token) throw new Error('没有可用登录态')
+          const shell = window.wannengShell
+          if (!shell?.openRaccoonClaim) throw new Error('此管理台不支持自动领取')
+          const opened = await shell.openRaccoonClaim(r.token, r.phone || '')
+          if (!opened?.ok) throw new Error(opened?.error || '窗口打开失败')
+          // 等这个窗口自然关闭（用户拖完自动关窗）；轮询到账后开下一个
+          let confirmed = false
+          for (let i = 0; i < 24; i++) {
+            await new Promise((res) => setTimeout(res, 5000))
+            const check = await api.raccoonClaimedToday(id).catch(() => null)
+            if (check?.state === 'claimed') { confirmed = true; break }
+          }
+          if (confirmed) done += 1
+          else toast(`${r.phone || id} 等待超时：请确认该窗口已拖动完成，或稍后单独重试`, 'err')
+        } catch (e) {
+          toast(`${account.user || '账号'} 领取失败：${e.message}`, 'err')
+        }
+      }
+      toast(done ? `已领取 ${done}/${pending.length} 个账号` : '本轮没有账号完成领取', done ? 'ok' : 'err')
+      refresh()
+      onChanged?.()
     } finally { setClaimBusy('') }
   }
 
@@ -683,15 +743,21 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
                 {data.checkin.accounts.map((account) => {
                   const state = checkinState(account)
                   const needsClaim = account.outcome === 'captcha'
+                  // 插件误报核对：账单里已有今日入账时按已领取显示
+                  const verified = needsClaim ? claimedToday[account.key] : null
+                  const shownDone = state.done || verified?.state === 'claimed'
+                  const shownText = shownDone
+                    ? (verified?.points ? `今日已领取 +${verified.points}` : '今日每日积分已领取')
+                    : state.text
                   return <article className="plugin-checkin" key={account.key}>
                     <div className="plugin-checkin-info">
                       <b>{account.user || account.key}</b>
-                      <span className={state.done ? 'badge green' : needsClaim ? 'badge orange' : 'badge gray'}>{state.text}</span>
+                      <span className={shownDone ? 'badge green' : needsClaim ? 'badge orange' : 'badge gray'}>{shownText}</span>
                     </div>
-                    <button className="btn sm primary" disabled={!!checkinBusy || state.done || working} onClick={() => doCheckin(account)}>
-                      {checkinBusy === account.key ? '签到中…' : state.done ? '已签到' : '立即签到'}
+                    <button className="btn sm primary" disabled={!!checkinBusy || shownDone || working} onClick={() => doCheckin(account)}>
+                      {checkinBusy === account.key ? '签到中…' : shownDone ? '已领取' : '立即签到'}
                     </button>
-                    {needsClaim && isDesktop && (
+                    {needsClaim && !shownDone && isDesktop && (
                       <button className="btn sm" disabled={!!claimBusy || working} onClick={() => openClaimWindow(account)}>
                         {claimBusy === account.key ? '领取中…' : '自动领取'}
                       </button>
@@ -702,9 +768,16 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
               {!!data.checkin.accounts.length && (
                 <div className="plugin-manager-save">
                   <span className="sub">一键签到会依次签该服务的全部账号；个别账号可能因上游限制签不了，结果会如实说明。</span>
-                  <button className="btn primary" disabled={!!checkinBusy || working} onClick={checkinAll}>
-                    {checkinBusy === '*' ? '签到中…' : '一键签到'}
-                  </button>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button className="btn primary" disabled={!!checkinBusy || working || !!claimBusy} onClick={checkinAll}>
+                      {checkinBusy === '*' ? '签到中…' : '一键签到'}
+                    </button>
+                    {keeperSupported && isDesktop && (
+                      <button className="btn primary" disabled={!!checkinBusy || working || !!claimBusy} onClick={claimAll}>
+                        {claimBusy === '*' ? '逐号领取中…' : '一键自动领取'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
               <p className="sub" style={{ marginTop: 14 }}>

@@ -292,6 +292,10 @@ export const api = new Proxy({
   raccoonClaimToken: (id) => request('/api/raccoon/keeper', {
     method: 'POST', body: { action: 'claim-token', id }, timeout: 30000,
   }),
+  // 今日每日积分是否已实际入账（界面签到的最终判据，绕开插件误报）
+  raccoonClaimedToday: (id) => request('/api/raccoon/keeper', {
+    method: 'POST', body: { action: 'claimed-today', id }, timeout: 45000,
+  }),
   raccoonKeeperAction: (action, body = {}) => request('/api/raccoon/keeper', {
     method: 'POST', body: { action, ...body }, timeout: 120000,
   }),

@@ -656,6 +656,14 @@ class ApiServer {
           if (!account) throw new Error('未找到该账号的可用登录态，请先续期或重新登录');
           return { ok: true, ...account };
         }
+        if (action === 'claimed-today') {
+          // 插件的签到判定读 www 域的积分账单，本机网络下该路径常被火山
+          // WAF 403（#2429 的反面），界面会把已领取的账号误报「待领取」。
+          // 这里直接查实际入账（bills type=income），作为界面的最终判据。
+          const result = keeper.claimedToday(body.id);
+          if (!result) throw new Error('未找到该账号的登录态');
+          return { ok: true, ...result };
+        }
         throw new Error('不支持的小浣熊保活操作');
       }
     }
