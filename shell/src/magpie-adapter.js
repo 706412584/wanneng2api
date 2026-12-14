@@ -1435,10 +1435,17 @@ class RoutingGroups {
   }
 }
 
+// 小浣熊额度兜底的性能红线：detail() 是所有面板动作的公共出口。
+const QUOTA_FALLBACK_TIMEOUT_MS = 5000;    // 单账号账单请求超时
+const QUOTA_FALLBACK_DEADLINE_MS = 10000;  // 整批兜底总预算
+const QUOTA_FALLBACK_MAX_ACCOUNTS = 24;    // 参与兜底的账号上限
+const QUOTA_FALLBACK_TTL_MS = 60 * 1000;   // 兜底结果缓存
+
 // 原生插件面板只访问已配置的本机内核，不暴露通用 HTTP 代理。
 class PluginPanel {
-  constructor({ getConfig, timeoutMs = 15000, maxBytes = 4 * 1024 * 1024 }) {
+  constructor({ getConfig, getKeeperDataDir, timeoutMs = 15000, maxBytes = 4 * 1024 * 1024 }) {
     this.getConfig = getConfig;
+    this.getKeeperDataDir = getKeeperDataDir || null;
     this.timeoutMs = timeoutMs;
     this.maxBytes = maxBytes;
     this.session = null;
@@ -1602,6 +1609,78 @@ class PluginPanel {
     // 签到不支持时不该让整页失败：内核较早版本没有 quotas 接口。
     detail.checkin = await this._checkin(detail.provider, ctx.row).catch(() => ({ supported: false, accounts: [] }));
     detail.quota = await this._quota(detail.provider).catch(() => ({ available: false, windows: [] }));
+    // 小浣熊兜底：插件读不到账单（www 域被 WAF 拦）时内核给不出任何窗口，
+    // 「额度」标签会消失。这里用裸域账单给每个账号算一个每日积分窗口。
+    // 性能红线：detail() 是所有面板动作的公共出口，兜底绝不能拖慢它——
+    // 并发 4、单请求短超时、整体 deadline 10s，结果缓存 60s，读不到就
+    // 静默保留内核原状（宁缺勿卡）。
+    if (detail.provider === 'raccoon' && !detail.quota.available) {
+      const now = Date.now();
+      const cached = this._quotaFallbackCache;
+      if (cached && cached.at > now - QUOTA_FALLBACK_TTL_MS) {
+        detail.quota = { ...detail.quota, ...cached.quota };
+        return detail;
+      }
+      const { RaccoonKeeper } = require('./raccoon-keeper');
+      const keeperDataDir = this.getKeeperDataDir ? this.getKeeperDataDir() : '';
+      if (!keeperDataDir) return detail;
+      // 账号来源：内核给不出 accounts 行时退到签到列表（两者都有 user）
+      const sources = (Array.isArray(detail.quota.accounts) && detail.quota.accounts.length)
+        ? detail.quota.accounts
+        : (Array.isArray(detail.checkin && detail.checkin.accounts) ? detail.checkin.accounts : []);
+      if (!sources.length) return detail;
+      const keeper = new RaccoonKeeper({ dataDir: keeperDataDir, quotaTimeoutMs: QUOTA_FALLBACK_TIMEOUT_MS });
+      const deadline = now + QUOTA_FALLBACK_DEADLINE_MS;
+      const results = await Promise.allSettled(
+        sources.slice(0, QUOTA_FALLBACK_MAX_ACCOUNTS).map((account) => keeper.raccoonQuotaWindows(
+          account.user || account.key,
+          { deadline },
+        )),
+      );
+      // 只收录「真的算出窗口」的账号；未登录/超时/读不到的保持内核原行
+      const fallback = [];
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (r.status === 'fulfilled' && r.value) {
+          fallback.push({ ...sources[i], windows: r.value });
+        }
+      }
+      if (!fallback.length) return detail;
+      const merged = new Map();
+      for (const account of fallback) {
+        for (const w of account.windows) {
+          const cur = merged.get(w.name) || { ...w, amount: 0, limit: 0 };
+          cur.amount += w.amount || 0;
+          cur.limit += w.limit || 0;   // 池上限随账号数累加（19 号 = 5700）
+          merged.set(w.name, cur);
+        }
+      }
+      // 兜底窗口是「已入账面值」不是「已用计数」（消费不同步），不给
+      // used/percent——否则刚领完就显示 100% 已用，用户以为额度耗尽。
+      const windows = [...merged.values()].map((w) => ({
+        ...w,
+        used: null,
+        percent: null,
+        display: `今日已入账 ${w.amount} / ${w.limit} credits`,
+      }));
+      const quota = {
+        available: true,
+        plan: detail.quota.plan,
+        user: detail.quota.user,
+        readAt: detail.quota.readAt,
+        error: detail.quota.error || '',
+        windows,
+        // 保留全部原始账号行（没登录态的没有窗口，不能从列表消失）
+        accounts: sources.map((account) => {
+          const hit = fallback.find((f) => (f.user || f.key) === (account.user || account.key));
+          return hit ? { ...account, windows: hit.windows } : account;
+        }),
+        accountCount: sources.length,
+        source: 'bills-fallback',
+      };
+      this._quotaFallbackCache = { at: now, quota };
+      detail.quota = quota;
+    }
     return detail;
   }
 

@@ -108,10 +108,16 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   const [claimBusy, setClaimBusy] = useState('')
   // 插件报「待领取」但实际已入账的账号（签到判定的最终核对）
   const [claimedToday, setClaimedToday] = useState({})
+  // 核对批次号：并发核对只让最新一批落盘，过期批次丢弃
+  const verifyGeneration = useRef(0)
 
-  /** 待领取账号核对实际入账：避免 WAF 挡住插件读账单导致误报 */
+  /** 待领取账号核对实际入账：避免 WAF 挡住插件读账单导致误报。
+   * 结果必须**合并**进已有状态（不是整体替换）：核对是分批的（重开页面
+   * 只补差额、一键领取逐号更新），整批覆盖会把其它账号已核实的「已领取」
+   * 抹掉，刷新一次徽章就翻转一次。generation 丢弃过期批次。 */
   const verifyClaimed = async (accounts) => {
     if (!keeperSupported || !isDesktop) return
+    const batch = ++verifyGeneration.current
     const next = {}
     await Promise.all(accounts.map(async (a) => {
       try {
@@ -119,22 +125,41 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
         if (r?.state) next[a.key] = r
       } catch { /* 查不到就保持插件原状态 */ }
     }))
-    setClaimedToday(next)
+    if (batch !== verifyGeneration.current) return // 已有更新的核对批次
+    setClaimedToday((prev) => ({ ...prev, ...next }))
   }
 
   useEffect(() => {
     if (tab !== 'checkin' || !keeperSupported) return
     const pending = (data?.checkin?.accounts || []).filter((a) => a.outcome === 'captcha')
-    if (pending.length) verifyClaimed(pending)
+    if (pending.length) {
+      // 已经核对过（非 unknown）的不重复查，重开页面后只补差额
+      const todo = pending.filter((a) => !claimedToday[a.key] || claimedToday[a.key].state === 'unknown')
+      if (todo.length) verifyClaimed(todo)
+    } else {
+      // 没有待领取的了：清掉核对结果，避免残留旧 key 影响下一次过滤
+      setClaimedToday({})
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, data?.checkin])
 
-  /** 打开壳内领取窗：先取该账号的可用 token，再交给 Electron IPC */
+  /** 打开壳内领取窗：先取该账号的可用 token，再交给 Electron IPC。
+   * claimBusy 保持到该账号确认到账或超时——窗口开着期间按钮一直是
+   * 「领取中…」，避免用户以为卡住而重复点击开出第二个窗（第二个窗
+   * 只会得到「已领取过」，看起来像"点领取又成功"）。 */
   const openClaimWindow = async (account) => {
     if (claimBusy) return
     setClaimBusy(account.key)
     try {
       const id = account.user || account.key
+      // 开窗前先复查：内核签到状态有缓存，可能这个号其实已经领过了
+      const pre = await api.raccoonClaimedToday(id).catch(() => null)
+      if (pre?.state === 'claimed') {
+        toast('该账号今日已领取', 'ok')
+        setClaimedToday((prev) => ({ ...prev, [account.key]: pre }))
+        refresh()
+        return
+      }
       const r = await api.raccoonClaimToken(id)
       if (!r?.token) throw new Error(r?.error || '没有可用登录态')
       const shell = window.wannengShell
@@ -142,8 +167,18 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
       const opened = await shell.openRaccoonClaim(r.token, r.phone || '')
       if (!opened?.ok) throw new Error(opened?.error || '领取窗口打开失败')
       toast('领取窗口已打开：滑块自动通过则几秒完成，弹出滑块请拖一下')
-      // 领取在另一个窗口进行；用户拖完回来后这里把最新状态拉回来
-      setTimeout(refresh, 6000)
+      // 轮询到账（与一键领取同一判据）；到账后按钮才恢复
+      for (let i = 0; i < 30; i++) {
+        await new Promise((res) => setTimeout(res, 4000))
+        const check = await api.raccoonClaimedToday(id).catch(() => null)
+        if (check?.state === 'claimed') {
+          setClaimedToday((prev) => ({ ...prev, [account.key]: check }))
+          toast(`已领取 +${check.points ?? 300}`, 'ok')
+          break
+        }
+      }
+      refresh()
+      onChanged?.()
     } catch (e) {
       toast(`自动领取失败：${e.message}`, 'err')
     } finally { setClaimBusy('') }
@@ -152,29 +187,50 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   /** 一键自动领取：依次为所有待领取账号打开领取窗（壳一次只保留少量窗口，串行最稳） */
   const claimAll = async () => {
     if (claimBusy || working || checkinBusy) return
-    const pending = (data?.checkin?.accounts || []).filter((a) => a.outcome === 'captcha' && !claimedToday[a.key]?.state)
-    if (!pending.length) { toast('没有待领取的账号', 'ok'); return }
+    // 只排除「已核实到账」的账号；unknown（查不到账单）照常领取，
+    // 否则一个账号核对失败就会把整个名单清空。
+    const pending = (data?.checkin?.accounts || []).filter(
+      (a) => a.outcome === 'captcha' && claimedToday[a.key]?.state !== 'claimed',
+    )
+    if (!pending.length) {
+      const allVerified = (data?.checkin?.accounts || []).every((a) => claimedToday[a.key]?.state === 'claimed')
+      toast(allVerified ? '全部账号今日已领取' : '没有待领取的账号', 'ok')
+      return
+    }
     setClaimBusy('*')
     let done = 0
     try {
       for (const account of pending) {
         try {
           const id = account.user || account.key
+          // 开窗前复查入账：一键流程里可能上一轮已领过这个号（内核签到
+          // 状态有缓存，pending 快照会过期），已领的直接跳过不再弹窗。
+          const pre = await api.raccoonClaimedToday(id).catch(() => null)
+          if (pre?.state === 'claimed') {
+            setClaimedToday((prev) => ({ ...prev, [account.key]: pre }))
+            done += 1
+            continue
+          }
           const r = await api.raccoonClaimToken(id)
           if (!r?.token) throw new Error('没有可用登录态')
           const shell = window.wannengShell
           if (!shell?.openRaccoonClaim) throw new Error('此管理台不支持自动领取')
           const opened = await shell.openRaccoonClaim(r.token, r.phone || '')
           if (!opened?.ok) throw new Error(opened?.error || '窗口打开失败')
-          // 等这个窗口自然关闭（用户拖完自动关窗）；轮询到账后开下一个
+          // 轮询到账（流水是最准的终态）；领完/已领过时窗口会自动关闭，
+          // 到账后立即进入下一个，不空等剩余轮询时间。
           let confirmed = false
-          for (let i = 0; i < 24; i++) {
-            await new Promise((res) => setTimeout(res, 5000))
+          for (let i = 0; i < 30; i++) {
+            await new Promise((res) => setTimeout(res, 4000))
             const check = await api.raccoonClaimedToday(id).catch(() => null)
-            if (check?.state === 'claimed') { confirmed = true; break }
+            if (check?.state === 'claimed') {
+              confirmed = true
+              setClaimedToday((prev) => ({ ...prev, [account.key]: check }))
+              break
+            }
           }
           if (confirmed) done += 1
-          else toast(`${r.phone || id} 等待超时：请确认该窗口已拖动完成，或稍后单独重试`, 'err')
+          else toast(`${r.phone || id} 2 分钟内未确认到账：窗口若还开着请拖完滑块，或稍后单独重试`, 'err')
         } catch (e) {
           toast(`${account.user || '账号'} 领取失败：${e.message}`, 'err')
         }
@@ -477,7 +533,7 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   }
 
   const doCheckin = async (account) => {
-    if (working || checkinBusy) return
+    if (working || checkinBusy || claimBusy) return
     setCheckinBusy(account.key)
     try {
       const current = ++generation.current
@@ -498,7 +554,7 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   // 成功/失败数如实提示——部分账号签不了（如 Qoder 需要官方客户端身份）
   // 不能一句「已完成」盖过去。
   const checkinAll = async () => {
-    if (working || checkinBusy) return
+    if (working || checkinBusy || claimBusy) return
     setCheckinBusy('*')
     try {
       const current = ++generation.current
@@ -754,7 +810,7 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
                       <b>{account.user || account.key}</b>
                       <span className={shownDone ? 'badge green' : needsClaim ? 'badge orange' : 'badge gray'}>{shownText}</span>
                     </div>
-                    <button className="btn sm primary" disabled={!!checkinBusy || shownDone || working} onClick={() => doCheckin(account)}>
+                    <button className="btn sm primary" disabled={!!checkinBusy || !!claimBusy || shownDone || working} onClick={() => doCheckin(account)}>
                       {checkinBusy === account.key ? '签到中…' : shownDone ? '已领取' : '立即签到'}
                     </button>
                     {needsClaim && !shownDone && isDesktop && (

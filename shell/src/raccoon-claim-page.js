@@ -117,14 +117,23 @@ function claimPageHtml({ token, origin = 'https://xiaohuanxiong.com', captcha = 
                   throw new Error('领取未确认：status=' + data.status);
                 }
                 say('已领取 +' + (data.granted_points || 0) + ' 分');
-                setTimeout(function () { try { window.close(); } catch (e) { /* 由用户关 */ } }, 2500);
+                setTimeout(function () { try { window.close(); } catch (e) { /* 用户关 */ } }, 250);
                 return { captchaResult: true, bizResult: true };
               })
               .catch(function (err) {
                 clearTimeout(claimTimer);
-                if (err.code === 1000204) { say('今日积分已领取过'); return { captchaResult: true, bizResult: false }; }
+                // 终态：提示后立即关窗，别让窗口留在屏上
+                if (err.code === 1000204) {
+                  say('今日积分已领取过');
+                  setTimeout(function () { try { window.close(); } catch (e) { /* 用户关 */ } }, 250);
+                  return { captchaResult: true, bizResult: false };
+                }
+                if (err.code === 1000205) {
+                  say('领取处理中，稍后可在积分明细确认');
+                  setTimeout(function () { try { window.close(); } catch (e) { /* 用户关 */ } }, 250);
+                  return { captchaResult: true, bizResult: false };
+                }
                 if (err.code === 1000203) { say('领取凭证已失效，请重试'); return { captchaResult: false, bizResult: false }; }
-                if (err.code === 1000205) { say('领取处理中，稍后可在积分明细确认'); return { captchaResult: true, bizResult: false }; }
                 // 滑块没过（1000201 等）：把状态亮出来并留在屏上等用户拖动；
                 // SDK 在 popup 里仍可用，用户拖完会再次触发本回调。
                 say('需要拖动滑块完成验证，完成后自动领取', true);
@@ -145,7 +154,11 @@ function claimPageHtml({ token, origin = 'https://xiaohuanxiong.com', captcha = 
         setTimeout(function () { btn.click(); }, 400);
       })
       .catch(function (err) {
-        if (err.code === 1000204 || /已领取/.test(err.message || '')) { say('今日积分已领取过'); return; }
+        if (err.code === 1000204 || /已领取/.test(err.message || '')) {
+          say('今日积分已领取过');
+          setTimeout(function () { try { window.close(); } catch (e) { /* 用户关 */ } }, 250);
+          return;
+        }
         if (err.code === 1000208 || /busy/i.test(err.message || '')) {
           say('领取通道忙碌，60 秒后自动重试…', true);
           setTimeout(start, 60000);

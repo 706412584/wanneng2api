@@ -323,22 +323,7 @@ class RaccoonKeeper {
     const account = this.claimTokenFor(id);
     if (!account) return null;
     try {
-      const res = await this._fetch(
-        `${this._claimApiBase()}/api/web/points/v2/bills?type=income&paging.limit=100&paging.offset=0`,
-        {
-          headers: {
-            Authorization: `Bearer ${account.token}`,
-            'X-Client-Platform': 'desktop-windows-x64',
-            'X-Client-Version': 'v1.0.0',
-            Accept: 'application/json',
-          },
-          signal: AbortSignal.timeout(20_000),
-        },
-      );
-      if (!res.ok) return { state: 'unknown', reason: `HTTP ${res.status}` };
-      const payload = await res.json().catch(() => null);
-      const items = payload && payload.data && Array.isArray(payload.data.items) ? payload.data.items : null;
-      if (!items) return { state: 'unknown', reason: '账单格式不兼容' };
+      const items = await this._incomeBills(account.token);
       const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
       const grant = items.find((x) => String(x && x.biz_type) === 'daily_grant'
         && String(x.grant_at || x.created_at || '').slice(0, 10) === today);
@@ -353,6 +338,74 @@ class RaccoonKeeper {
   /** 账单接口基址：默认裸域（本机网络下 www 的 bills 路径被 WAF 拦）。 */
   _claimApiBase() {
     return String(process.env.RACCOON_BILLS_BASE || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
+  }
+
+  /**
+   * 读某账号的收入账单（原始行）。claimedToday 与额度兜底共用。
+   * opts.timeoutMs / opts.deadline：额度兜底的性能红线——面板打开不能
+   * 被慢账单拖死，默认 20s（签到核对），兜底路径传 5s。
+   */
+  async _incomeBills(token, opts = {}) {
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 20_000;
+    const deadline = Number(opts.deadline) > 0 ? Number(opts.deadline) : 0;
+    const signals = [AbortSignal.timeout(timeoutMs)];
+    if (deadline) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error('额度兜底总预算已用完');
+      signals.push(AbortSignal.timeout(left));
+    }
+    const res = await this._fetch(
+      `${this._claimApiBase()}/api/web/points/v2/bills?type=income&paging.limit=100&paging.offset=0`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Client-Platform': 'desktop-windows-x64',
+          'X-Client-Version': 'v1.0.0',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.any(signals),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload = await res.json().catch(() => null);
+    const items = payload && payload.data && Array.isArray(payload.data.items) ? payload.data.items : null;
+    if (!items) throw new Error('账单格式不兼容');
+    return items;
+  }
+
+  /**
+   * 额度兜底：插件读不到账单（www 被 WAF 拦）时，内核的额度窗口是空的，
+   * 界面「额度」标签随之消失。这里从收入账单算一个「每日积分池」窗口：
+   * 今天（北京时间）的 daily_grant 就是该账号当前可用的每日积分。
+   * opts.deadline：整批兜底的总预算（毫秒时刻），超时立即放弃不拖累面板。
+   * 返回 null 表示算不出来，调用方保持内核原状。
+   */
+  async raccoonQuotaWindows(id, opts = {}) {
+    const account = this.claimTokenFor(id);
+    if (!account) return null;
+    if (opts.deadline && Date.now() > opts.deadline) return null;
+    try {
+      const items = await this._incomeBills(account.token, opts);
+      const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      const todayGrant = items.find((x) => String(x && x.biz_type) === 'daily_grant'
+        && String(x.grant_at || x.created_at || '').slice(0, 10) === today);
+      const amount = todayGrant ? Math.max(0, Math.floor(Number(todayGrant.points) || 0)) : 0;
+      return [{
+        name: '每日积分',
+        amount,
+        limit: 300,
+        // 兜底是「已入账面值」不是「已用计数」（消费不同步），不给
+        // used/percent——否则刚领完就显示 100% 已用，用户以为额度耗尽。
+        used: null,
+        percent: null,
+        display: `${amount} / 300 credits`,
+        unit: 'credits',
+        resetsAt: todayGrant ? String(todayGrant.expire_at || '') : '',
+        source: 'bills-fallback',
+      }];
+    } catch {
+      return null;
+    }
   }
 
   async _loginAndApply(row) {

@@ -243,6 +243,7 @@ const CLAIM_ORIGIN = 'https://xiaohuanxiong.com';
 function openRaccoonClaimWindow({ token, phone }) {
   if (typeof token !== 'string' || !token.trim()) return { ok: false, error: '账号没有可用 token，请先续期或登录' };
   if (claimWindows.size >= 3) return { ok: false, error: '已有多个领取窗口在运行' };
+  const claimLog = (msg) => shellLog('info', `[raccoon-claim${phone ? `:${phone}` : ''}] ${msg}`);
   try {
     const { session } = require('electron');
     const { claimPageHtml } = require('./raccoon-claim-page');
@@ -258,6 +259,20 @@ function openRaccoonClaimWindow({ token, phone }) {
         return new Response(html, {
           headers: { 'Content-Type': 'text/html; charset=utf-8' },
         });
+      }
+      // 领取/准备接口的响应留档：失败排查全靠这一行。body 会带
+      // claim_token（一次性凭证）——脱敏后再落日志。
+      if (url.hostname === 'xiaohuanxiong.com' && url.pathname.includes('daily-claim')) {
+        const cloned = net.fetch(request);
+        cloned.then((res) => {
+          res.clone().text().then((body) => {
+            const redacted = String(body).slice(0, 200)
+              .replace(/("(?:claim_?token|access_?token|refresh_?token|captcha_?param)"\s*:\s*")[^"]{4}[^"]*(")/gi, '$1…$2')
+              .replace(/((?:claim_token|access_token|refresh_token|captcha_param)=[^&\s]{4})[^&\s]*/gi, '$1…');
+            claimLog(`API ${request.method} ${url.pathname} → ${res.status} ${redacted}`);
+          }).catch(() => {});
+        }).catch((e) => claimLog(`API ${request.method} ${url.pathname} 网络错误: ${e.message}`));
+        return cloned;
       }
       return net.fetch(request);
     });
@@ -294,11 +309,21 @@ function openRaccoonClaimWindow({ token, phone }) {
 
     win.on('closed', () => {
       claimWindows.delete(win);
+      claimLog('窗口关闭');
       try { ses.protocol.unhandle('https'); } catch { /* 已销毁 */ }
       try { ses.clearStorageData(); } catch { /* 已销毁 */ }
     });
+    // 页面标题即领取状态（已领取 +300 / 需要拖动滑块 / 失败原因…），
+    // 完整留档到 manager.log，下次出问题直接看日志定位。
+    win.webContents.on('page-title-update', (_e, title) => {
+      const state = String(title || '').replace(/^raccoon-claim:?/i, '').trim();
+      if (state) claimLog(`状态: ${state}`);
+    });
+    win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+      claimLog(`页面加载失败 code=${code} ${desc} ${String(url).slice(0, 80)}`);
+    });
 
-    win.loadURL(CLAIM_ORIGIN + CLAIM_PAGE_PATH).catch((e) => {
+    win.loadURL(CLAIM_ORIGIN + CLAIM_PAGE_PATH).then(() => claimLog('领取页已加载')).catch((e) => {
       shellLog('warn', `[raccoon-claim] 领取页加载失败: ${e.message}`);
     });
     return { ok: true };

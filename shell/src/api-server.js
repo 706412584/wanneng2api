@@ -121,6 +121,8 @@ class ApiServer {
     this.server = null;
     this.pluginPanel = deps.pluginPanel || new (require('./magpie-adapter').PluginPanel)({
       getConfig: () => deps.store.getPlatform('magpie-web'),
+      // 小浣熊额度兜底需要从账单算窗口，得知道壳的数据目录在哪。
+      getKeeperDataDir: () => (deps.store && deps.store.dataDir) || '',
     });
     this.routingGroups = deps.routingGroups || new (require('./magpie-adapter').RoutingGroups)({
       getConfig: () => deps.store.getPlatform('magpie-web'),
@@ -660,7 +662,7 @@ class ApiServer {
           // 插件的签到判定读 www 域的积分账单，本机网络下该路径常被火山
           // WAF 403（#2429 的反面），界面会把已领取的账号误报「待领取」。
           // 这里直接查实际入账（bills type=income），作为界面的最终判据。
-          const result = keeper.claimedToday(body.id);
+          const result = await keeper.claimedToday(body.id);
           if (!result) throw new Error('未找到该账号的登录态');
           return { ok: true, ...result };
         }

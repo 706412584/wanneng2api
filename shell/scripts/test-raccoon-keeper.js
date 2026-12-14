@@ -191,6 +191,19 @@ async function main() {
       assert.equal(claimed.state, 'claimed', '今天的 daily_grant 存在应判为已领取');
       assert.equal(claimed.points, 300);
       assert.ok(calls.at(-1).url.includes('/points/v2/bills?type=income'), '应读收入流水');
+
+      // 额度兜底：账单读不到时给 null（保持内核原状），读到时给每日池窗口
+      const quota = await claimer.raccoonQuotaWindows(id2);
+      assert.ok(quota && quota.length === 1 && quota[0].name === '每日积分', '兜底应产出每日积分窗口');
+      assert.equal(quota[0].amount, 300);
+      assert.equal(quota[0].limit, 300);
+      const quotaNone = await claimer.raccoonQuotaWindows('no-such-account');
+      assert.equal(quotaNone, null, '没有登录态时不应编造窗口');
+      const claimerErr = new RaccoonKeeper({
+        dataDir, magpieDir,
+        fetchImpl: async () => ({ ok: false, status: 403 }),
+      });
+      assert.equal(await claimerErr.raccoonQuotaWindows(id2), null, '账单读不到时应返回 null');
     }
 
     // 管理 API：列表、启停、拒绝未知操作
