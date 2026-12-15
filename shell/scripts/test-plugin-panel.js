@@ -2,12 +2,14 @@
 // 只使用隔离的本机内核桩，不连接或启停用户的服务。
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { createRequire } = require('node:module');
-const { PluginPanel, RoutingGroups } = require('../src/magpie-adapter');
+const adapter = require('../src/magpie-adapter');
+const { PluginPanel, RoutingGroups } = adapter;
 const { ApiServer } = require('../src/api-server');
 
 async function testPluginCatalog() {
@@ -117,8 +119,20 @@ async function main() {
       models: [], chosen: [], exposed: 0 }] };
   let mode = 'ok';
   let failSave = false;
+  let raccoonUsers = [];
   const stub = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (data) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)); };
+    if (u.pathname === '/api/web/points/v1/balance') {
+      return send({ data: { daily_points: req.headers.authorization === 'Bearer fixture-b' ? null : 120 } });
+    }
+    if (u.pathname === '/api/web/office/v3/setting_info') {
+      return send({ data: { daily_point_claim: { business_date_timestamp: Date.now(), status: 'unknown' } } });
+    }
+    if (u.pathname === '/api/web/points/v2/bills') {
+      const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      return send({ data: { items: [{ biz_type: 'daily_grant', points: 300, grant_at: today }] } });
+    }
     if (u.pathname === '/') {
       calls.push({ path: '/', cookie: req.headers.cookie });
       if (mode === 'redirect') { res.writeHead(303, { Location: 'http://example.invalid/' }); return res.end(); }
@@ -133,7 +147,6 @@ async function main() {
     for await (const chunk of req) text += chunk;
     const body = text ? JSON.parse(text) : undefined;
     calls.push({ path: u.pathname, body });
-    const send = (data) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)); };
     if (mode === 'large') return send({ huge: 'x'.repeat(10000) });
     if (mode === 'bad') return res.end('not-json');
     if (mode === 'timeout') return;
@@ -178,6 +191,7 @@ async function main() {
       return send({ groups: state.groups });
     }
     if (u.pathname === '/api/usage/quotas') return send([
+      ...raccoonUsers.map((user) => ({ provider: 'raccoon', user })),
       { provider: 'test', name: '测试插件', user: 'alice', checkins: true, plan: 'Free',
         checkinBy: 'plugin:test', checkinKey: 'test|alice',
         // 上一次签到是昨天；调用 checkin-account 后置为今天已领（照真实流转）
@@ -230,6 +244,9 @@ async function main() {
   const origin = `http://127.0.0.1:${stub.address().port}`;
   const config = { adminPanel: origin + '/?k=test-web-key' };
   const panel = new PluginPanel({ getConfig: () => config });
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'w2a-panel-'));
+  const originalConfigDir = adapter.magpieConfigDir;
+  const originalBillsBase = process.env.RACCOON_BILLS_BASE;
   let api;
   try {
     const detail = await panel.detail(pkg, 'test');
@@ -430,9 +447,8 @@ async function main() {
     assert.equal(JSON.stringify(state.providers), providersBeforeDelete, '删除组不得修改 providers');
     await assert.rejects(routing.remove(zhBody.id), /不存在/, '重复删除必须报不存在');
 
-    const apiPanel = new PluginPanel({ getConfig: () => config });
     api = new ApiServer({
-      store: { getPlatform: () => config }, pluginPanel: apiPanel,
+      store: { dataDir: fixtureDir, getPlatform: () => config },
       aliasSync: { request: () => ({ ok: true }), close: async () => {}, start: () => {} },
     });
     await api.listen('127.0.0.1:0');
@@ -453,6 +469,49 @@ async function main() {
     const wrong = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ package: pkg, provider: 'other', action: 'account-remove', user: 'bob' }) });
     assert.equal(wrong.status, 400);
+
+    // 隔离账号目录和上游，走 Manager API → 插件面板 → 每日积分查询。
+    adapter.magpieConfigDir = () => fixtureDir;
+    process.env.RACCOON_BILLS_BASE = origin;
+    state.plugins.push({ id: 'raccoon', pid: 'raccoon', spec, name: '小浣熊' });
+    raccoonUsers = ['a', 'b'];
+    fs.writeFileSync(path.join(fixtureDir, 'plugin-auth.json'), JSON.stringify(Object.fromEntries(
+      ['a', 'b', 'c'].map((user) => [`raccoon#${user}`, { accountId: user, access: `fixture-${user}` }]),
+    )));
+    const check = await fetch(new URL('/api/raccoon/keeper', url), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'claimed-today', id: 'b' }),
+    });
+    assert.equal(check.status, 200);
+    const verified = await check.json();
+    assert.equal(verified.state, 'claimed', '状态未知时，管理台应返回账单确认的已领取状态');
+    assert.equal(verified.points, 300);
+    const mixed = await fetch(url + '?' + new URLSearchParams({ package: pkg, provider: 'raccoon' }));
+    assert.equal(mixed.status, 200);
+    const { quota } = await mixed.json();
+    assert.deepEqual(quota.windows.map((w) => [w.source, w.amount, w.limit]), [
+      ['balance-fallback', 120, 300], ['bills-fallback', 300, 300],
+    ], '剩余 120 和入账 300 不能合计成 420 / 600');
+    assert.equal(quota.source, 'mixed-fallback');
+    assert.match(quota.windows[0].name, /剩余/);
+    assert.match(quota.windows[1].name, /今日已入账/);
+    assert.deepEqual(quota.accounts.map((a) => a.windows[0].name), quota.windows.map((w) => w.name));
+    assert.ok(quota.windows.every((w) => w.percent === null && w.used === null));
+
+    // 每个场景独立建面板，避免读到上一批的 60 秒缓存。
+    for (const [users, source, amount, limit] of [
+      [['a', 'c'], 'balance-fallback', 240, 600],
+      [['b'], 'bills-fallback', 300, 300],
+    ]) {
+      raccoonUsers = users;
+      const singleSource = new PluginPanel({ getConfig: () => config, getKeeperDataDir: () => fixtureDir });
+      const { quota: q } = await singleSource.detail(pkg, 'raccoon');
+      assert.equal(q.source, source);
+      assert.deepEqual(q.windows.map((w) => [w.source, w.amount, w.limit]), [[source, amount, limit]]);
+      assert.match(q.windows[0].display, source === 'balance-fallback' ? /剩余/ : /今日已入账/);
+    }
+    console.log('PASS 小浣熊额度：余额与入账分列、同源合计、单账号来源');
+
     await assert.rejects(new PluginPanel({ getConfig: () => ({ adminPanel: 'http://example.invalid/' }) }).detail(pkg, 'test'), /仅允许/);
     mode = 'redirect';
     await assert.rejects(new PluginPanel({ getConfig: () => config }).detail(pkg, 'test'), /跨站/);
@@ -467,6 +526,10 @@ async function main() {
     await assert.rejects(new PluginPanel({ getConfig: () => config, timeoutMs: 50 }).detail(pkg, 'test'), /超时/);
     console.log('PASS 插件面板：会话鉴权、脱敏、多 provider、操作归属、动态登录、保存保留配置、HTTP 路由与错误边界');
   } finally {
+    adapter.magpieConfigDir = originalConfigDir;
+    if (originalBillsBase === undefined) delete process.env.RACCOON_BILLS_BASE;
+    else process.env.RACCOON_BILLS_BASE = originalBillsBase;
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
     if (api) { api.server.closeAllConnections(); await api.close(); }
     stub.closeAllConnections();
     await new Promise((resolve) => stub.close(resolve));

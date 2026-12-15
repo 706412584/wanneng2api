@@ -29,6 +29,16 @@ const REFRESH_WINDOW_MS = 7 * 24 * 3600 * 1000; // 剩余不足 7 天就续期
 const CHECK_INTERVAL_MS = 6 * 3600 * 1000;      // 每 6 小时巡检一次
 const LOGIN_TIMEOUT_MS = 30_000;
 
+function beijingDay(ms = Date.now()) {
+  return new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function todayGrant(items) {
+  const today = beijingDay();
+  return items.find((x) => x?.biz_type === 'daily_grant'
+    && String(x.grant_at || x.created_at || '').slice(0, 10) === today);
+}
+
 const MASK = (phone) => {
   const s = String(phone || '');
   if (s.length < 7) return s;
@@ -311,22 +321,20 @@ class RaccoonKeeper {
     return { token: entry.access, phone: (row && row.phone) || entry.phone || '', accountId: entry.accountId || '' };
   }
 
-  /**
-   * 查某账号今天的每日积分是否已实际入账（界面签到的最终判据）。
-   * 插件自身的签到判定在小浣熊把每日积分改为手动领取后只读
-   * setting_info + bills；部分网络下 bills（www 域）恒被 WAF 403，插件
-   * 只能回落到「待领取」的提示。这里直接查账单流水：今天的
-   * daily_grant 存在即为已领取，界面不再被「待领取」误导。
-   * 读不到时如实返回 unknown，界面保持插件原状态。
-   */
+  /** 只采信北京时间当天的明确状态，缺失、未知或过期时改查入账流水。 */
   async claimedToday(id) {
     const account = this.claimTokenFor(id);
     if (!account) return null;
     try {
-      const items = await this._incomeBills(account.token);
-      const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-      const grant = items.find((x) => String(x && x.biz_type) === 'daily_grant'
-        && String(x.grant_at || x.created_at || '').slice(0, 10) === today);
+      const claim = (await this._fetchSettingInfo(account.token)).daily_point_claim;
+      const stamp = Number(claim?.business_date_timestamp);
+      if (Number.isFinite(stamp) && beijingDay(stamp) === beijingDay()) {
+        if (claim.status === 'claimed') return { state: 'claimed', points: Math.floor(Number(claim.points) || 0) };
+        if (claim.status === 'claimable') return { state: 'claimable' };
+      }
+    } catch { /* 继续查账单 */ }
+    try {
+      const grant = todayGrant(await this._incomeBills(account.token));
       return grant
         ? { state: 'claimed', points: Math.floor(Number(grant.points) || 0), expireAt: grant.expire_at || '' }
         : { state: 'claimable' };
@@ -373,39 +381,80 @@ class RaccoonKeeper {
     return items;
   }
 
-  /**
-   * 额度兜底：插件读不到账单（www 被 WAF 拦）时，内核的额度窗口是空的，
-   * 界面「额度」标签随之消失。这里从收入账单算一个「每日积分池」窗口：
-   * 今天（北京时间）的 daily_grant 就是该账号当前可用的每日积分。
-   * opts.deadline：整批兜底的总预算（毫秒时刻），超时立即放弃不拖累面板。
-   * 返回 null 表示算不出来，调用方保持内核原状。
-   */
+  /** 优先显示剩余余额，无法读取时仅报告今日入账，不将两者当成已用量。 */
   async raccoonQuotaWindows(id, opts = {}) {
     const account = this.claimTokenFor(id);
-    if (!account) return null;
-    if (opts.deadline && Date.now() > opts.deadline) return null;
+    if (!account || (opts.deadline && Date.now() >= opts.deadline)) return null;
+    let points, source, resetsAt = '';
     try {
-      const items = await this._incomeBills(account.token, opts);
-      const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-      const todayGrant = items.find((x) => String(x && x.biz_type) === 'daily_grant'
-        && String(x.grant_at || x.created_at || '').slice(0, 10) === today);
-      const amount = todayGrant ? Math.max(0, Math.floor(Number(todayGrant.points) || 0)) : 0;
-      return [{
-        name: '每日积分',
-        amount,
-        limit: 300,
-        // 兜底是「已入账面值」不是「已用计数」（消费不同步），不给
-        // used/percent——否则刚领完就显示 100% 已用，用户以为额度耗尽。
-        used: null,
-        percent: null,
-        display: `${amount} / 300 credits`,
-        unit: 'credits',
-        resetsAt: todayGrant ? String(todayGrant.expire_at || '') : '',
-        source: 'bills-fallback',
-      }];
+      points = await this._balanceDailyPoints(account.token, opts);
+      source = 'balance-fallback';
     } catch {
-      return null;
+      try {
+        const grant = todayGrant(await this._incomeBills(account.token, opts));
+        points = Number(grant?.points) || 0;
+        resetsAt = String(grant?.expire_at || '');
+        source = 'bills-fallback';
+      } catch {
+        return null;
+      }
     }
+    const amount = Math.max(0, Math.floor(points));
+    return [{
+      name: '每日积分', amount, limit: 300, used: null, percent: null,
+      display: `${amount} / 300 credits`, unit: 'credits', resetsAt, source,
+    }];
+  }
+
+  /** /points/v1/balance 的 daily_points（官方维护的每日池余额）。 */
+  async _balanceDailyPoints(token, opts = {}) {
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 5_000;
+    const deadline = Number(opts.deadline) > 0 ? Number(opts.deadline) : 0;
+    const signals = [AbortSignal.timeout(timeoutMs)];
+    if (deadline) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error('额度兜底总预算已用完');
+      signals.push(AbortSignal.timeout(left));
+    }
+    const res = await this._fetch(
+      `${this._claimApiBase()}/api/web/points/v1/balance`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Client-Platform': 'desktop-windows-x64',
+          'X-Client-Version': 'v1.0.0',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.any(signals),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload = await res.json().catch(() => null);
+    const value = payload?.data?.daily_points;
+    const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    if (!Number.isFinite(n)) throw new Error('balance 格式不兼容');
+    return n;
+  }
+
+  /** setting_info 完整负载（签到核对用），带超时预算。 */
+  async _fetchSettingInfo(token, opts = {}) {
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 10_000;
+    const res = await this._fetch(
+      `${this._claimApiBase()}/api/web/office/v3/setting_info`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Client-Platform': 'desktop-windows-x64',
+          'X-Client-Version': 'v1.0.0',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload = await res.json().catch(() => null);
+    if (!payload || typeof payload !== 'object' || !payload.data) throw new Error('setting_info 格式不兼容');
+    return payload.data;
   }
 
   async _loginAndApply(row) {

@@ -169,21 +169,26 @@ async function main() {
       fs.writeFileSync(authFile2, JSON.stringify(a2, null, 2));
     }
 
-    // claimedToday：入账判定读账单流水（这里是 E2E 接口形状回归；
-    // 网络依赖的部分由实机验证覆盖）
+    // 按接口分别返回签到状态和流水，避免用同一份账单响应掩盖主路径的错误。
+    const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const midnight = Date.parse(`${today}T00:00:00+08:00`);
+    let dailyClaim;
+    let dailyPoints;
+    let billsAvailable = true;
+    const claimer = new RaccoonKeeper({
+      dataDir, magpieDir,
+      fetchImpl: async (url) => {
+        calls.push({ url });
+        const ok = (data) => ({ ok: true, status: 200, json: async () => ({ code: 0, data }) });
+        if (url.endsWith('/office/v3/setting_info')) return ok({ daily_point_claim: dailyClaim });
+        if (url.endsWith('/points/v1/balance')) return ok({ daily_points: dailyPoints });
+        if (billsAvailable && url.includes('/points/v2/bills?type=income')) {
+          return ok({ items: [{ biz_type: 'daily_grant', points: 300, grant_at: today, expire_at: '2099-01-01' }] });
+        }
+        return { ok: false, status: 503 };
+      },
+    });
     {
-      const claimer = new RaccoonKeeper({
-        dataDir, magpieDir,
-        fetchImpl: async (url) => {
-          calls.push({ url });
-          return {
-            ok: true, status: 200,
-            json: async () => ({ code: 0, data: { items: [
-              { biz_type: 'daily_grant', points: 300, grant_at: new Date(Date.now() + 8 * 3600 * 1000).toISOString(), expire_at: '2099-01-01' },
-            ] } }),
-          };
-        },
-      });
       const t = await claimer.claimedToday('no-such-account');
       assert.equal(t, null, '没有登录态的账号应返回 null');
       const id2 = renewer.list().accounts[0].id;
@@ -192,11 +197,39 @@ async function main() {
       assert.equal(claimed.points, 300);
       assert.ok(calls.at(-1).url.includes('/points/v2/bills?type=income'), '应读收入流水');
 
+      for (const status of [undefined, 'unknown', 'inactive']) {
+        dailyClaim = { business_date_timestamp: midnight, status };
+        assert.equal((await claimer.claimedToday(id2)).state, 'claimed', `${status} 不能覆盖今日入账记录`);
+      }
+      dailyClaim = { business_date_timestamp: midnight - 1, status: 'claimable' };
+      assert.equal((await claimer.claimedToday(id2)).state, 'claimed', '北京时间零点之前的状态不能用于今天');
+      billsAvailable = false;
+      dailyClaim = { business_date_timestamp: midnight, status: 'unknown' };
+      assert.equal((await claimer.claimedToday(id2)).state, 'unknown', '两种来源都不确定时不得推断可领取');
+      dailyClaim = { business_date_timestamp: midnight, status: 'claimed', points: 125 };
+      assert.deepEqual(await claimer.claimedToday(id2), { state: 'claimed', points: 125 });
+      dailyClaim = { business_date_timestamp: midnight, status: 'claimable' };
+      assert.deepEqual(await claimer.claimedToday(id2), { state: 'claimable' });
+      billsAvailable = true;
+
       // 额度兜底：账单读不到时给 null（保持内核原状），读到时给每日池窗口
       const quota = await claimer.raccoonQuotaWindows(id2);
       assert.ok(quota && quota.length === 1 && quota[0].name === '每日积分', '兜底应产出每日积分窗口');
       assert.equal(quota[0].amount, 300);
       assert.equal(quota[0].limit, 300);
+      for (dailyPoints of [null, '', '   ', false, true, [], [25], {}, 'invalid', 'Infinity']) {
+        const [w] = await claimer.raccoonQuotaWindows(id2);
+        assert.equal(w.source, 'bills-fallback', `无效余额 ${JSON.stringify(dailyPoints)} 应回退账单`);
+        assert.equal(w.amount, 300);
+      }
+      for (dailyPoints of [0, '0', 125, '125.5']) {
+        const [w] = await claimer.raccoonQuotaWindows(id2);
+        assert.equal(w.source, 'balance-fallback', '合法余额（包括零）不能被账单覆盖');
+        assert.equal(w.amount, Math.floor(Number(dailyPoints)));
+      }
+      dailyPoints = null;
+      billsAvailable = false;
+      assert.equal(await claimer.raccoonQuotaWindows(id2), null, '无有效余额和账单时不能显示为零');
       const quotaNone = await claimer.raccoonQuotaWindows('no-such-account');
       assert.equal(quotaNone, null, '没有登录态时不应编造窗口');
       const claimerErr = new RaccoonKeeper({

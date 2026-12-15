@@ -1609,11 +1609,8 @@ class PluginPanel {
     // 签到不支持时不该让整页失败：内核较早版本没有 quotas 接口。
     detail.checkin = await this._checkin(detail.provider, ctx.row).catch(() => ({ supported: false, accounts: [] }));
     detail.quota = await this._quota(detail.provider).catch(() => ({ available: false, windows: [] }));
-    // 小浣熊兜底：插件读不到账单（www 域被 WAF 拦）时内核给不出任何窗口，
-    // 「额度」标签会消失。这里用裸域账单给每个账号算一个每日积分窗口。
-    // 性能红线：detail() 是所有面板动作的公共出口，兜底绝不能拖慢它——
-    // 并发 4、单请求短超时、整体 deadline 10s，结果缓存 60s，读不到就
-    // 静默保留内核原状（宁缺勿卡）。
+    // 内核没有额度窗口时，按账号补充剩余余额或今日入账。两种口径不能相加。
+    // detail() 是所有面板动作的公共出口，整批查询共用截止时间并缓存结果。
     if (detail.provider === 'raccoon' && !detail.quota.available) {
       const now = Date.now();
       const cached = this._quotaFallbackCache;
@@ -1637,31 +1634,26 @@ class PluginPanel {
           { deadline },
         )),
       );
-      // 只收录「真的算出窗口」的账号；未登录/超时/读不到的保持内核原行
-      const fallback = [];
-      for (let i = 0; i < results.length; i++) {
-        const r = results[i];
-        if (r.status === 'fulfilled' && r.value) {
-          fallback.push({ ...sources[i], windows: r.value });
-        }
-      }
-      if (!fallback.length) return detail;
       const merged = new Map();
-      for (const account of fallback) {
-        for (const w of account.windows) {
-          const cur = merged.get(w.name) || { ...w, amount: 0, limit: 0 };
-          cur.amount += w.amount || 0;
-          cur.limit += w.limit || 0;   // 池上限随账号数累加（19 号 = 5700）
-          merged.set(w.name, cur);
+      const accounts = sources.map((account, i) => {
+        const result = results[i];
+        if (result?.status !== 'fulfilled' || !result.value) {
+          return { ...account, windows: account.windows || [] };
         }
-      }
-      // 兜底窗口是「已入账面值」不是「已用计数」（消费不同步），不给
-      // used/percent——否则刚领完就显示 100% 已用，用户以为额度耗尽。
+        // 面板优先显示 name 和计数，不显示 display；分列和合计都要标明口径。
+        const windows = result.value.map((w) => {
+          const name = w.source === 'balance-fallback' ? '每日积分（剩余）' : '每日积分（今日已入账）';
+          const total = merged.get(w.source) || { ...w, name, amount: 0, limit: 0 };
+          total.amount += w.amount;
+          total.limit += w.limit;
+          merged.set(w.source, total);
+          return { ...w, name };
+        });
+        return { ...account, windows };
+      });
+      if (!merged.size) return detail;
       const windows = [...merged.values()].map((w) => ({
-        ...w,
-        used: null,
-        percent: null,
-        display: `今日已入账 ${w.amount} / ${w.limit} credits`,
+        ...w, display: `${w.name} ${w.amount} / ${w.limit} credits`,
       }));
       const quota = {
         available: true,
@@ -1670,13 +1662,9 @@ class PluginPanel {
         readAt: detail.quota.readAt,
         error: detail.quota.error || '',
         windows,
-        // 保留全部原始账号行（没登录态的没有窗口，不能从列表消失）
-        accounts: sources.map((account) => {
-          const hit = fallback.find((f) => (f.user || f.key) === (account.user || account.key));
-          return hit ? { ...account, windows: hit.windows } : account;
-        }),
-        accountCount: sources.length,
-        source: 'bills-fallback',
+        accounts,
+        accountCount: accounts.length,
+        source: windows.length === 1 ? windows[0].source : 'mixed-fallback',
       };
       this._quotaFallbackCache = { at: now, quota };
       detail.quota = quota;
