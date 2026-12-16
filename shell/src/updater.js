@@ -137,7 +137,11 @@ class PlatformUpdater {
       hasUpdate,
       noAsset,
       assetPattern: u.assetPattern || '',
-      assetUrl: asset ? asset.browser_download_url : null,
+      // 私有仓库的 browser_download_url 即便带 Authorization 也返回 404，
+      // 只有 API asset 端点（asset.url + Accept: application/octet-stream）
+      // 才能取到资产。有 token 时优先走 API 端点；公开仓库仍用直链，
+      // 少一次 302 跳转也少一份 token 暴露面。
+      assetUrl: asset ? (this._githubToken() && asset.url ? asset.url : asset.browser_download_url) : null,
       assetName: asset ? asset.name : null,
       assetSize: asset ? asset.size : null,
       sha256: asset && asset.digest && asset.digest.startsWith('sha256:')
@@ -290,7 +294,7 @@ class PlatformUpdater {
       this._installState(id, { status: 'downloading', message: `正在下载 ${info.assetName}`, version: info.latest });
       await this._download(info.assetUrl, dlPath, 0, ({ received, total }) => {
         this._installState(id, { received, total: total || info.assetSize || 0 });
-      });
+      }, this._githubToken());
       if (info.sha256) {
         const actual = await this._sha256File(dlPath);
         if (actual !== info.sha256) throw new Error('发布包 SHA-256 校验失败');
@@ -536,7 +540,9 @@ class PlatformUpdater {
       // 1. 下载（.part 防半包）
       setStatus('updating', '');
       rt.appendLog('manager', `[update] 下载 ${info.assetUrl}`);
-      const dlPath = await this._download(info.assetUrl, path.join(updDir, path.basename(info.assetUrl) + '.part'));
+      // 文件名必须取 assetName 而不是 URL 的 basename：走 API asset 端点时
+      // URL 末尾是数字 id，丢掉 .tar.gz/.zip 后缀会让 _replaceDir 判不出格式。
+      const dlPath = await this._download(info.assetUrl, path.join(updDir, info.assetName + '.part'), 0, null, this._githubToken());
 
       // 2. 可选 sha256 校验
       if (info.sha256) {
@@ -881,19 +887,33 @@ class PlatformUpdater {
     return false;
   }
 
-  async _download(url, destPart, hop = 0, onProgress = null) {
+  /** 读取设置里的 GitHub Token（查询 release 与下载私有仓库资产都要用） */
+  _githubToken() {
+    const u = this.store.manager && this.store.manager.update;
+    return (u && u.githubToken) || null;
+  }
+
+  async _download(url, destPart, hop = 0, onProgress = null, token = null) {
     // GitHub 的资源地址会 302 到 objects.githubusercontent.com，正常一跳；
     // 给个上限避免被错误配置的代理/异常跳转拖成无限递归。
     if (hop > 5) throw new Error('下载重定向次数过多');
     return new Promise((resolve, reject) => {
       const mod = url.startsWith('https:') ? https : http;
+      // 私有仓库的 browser_download_url 匿名访问会 404，必须带 Authorization。
+      // 但 302 之后跳到 objects.githubusercontent.com（预签名地址），
+      // 那里带上 token 反而会被拒/泄露，所以只在 github.com 域发。
+      const headers = { 'User-Agent': 'wanneng2api-shell' };
+      if (token && /(^|\.)github\.com$/.test(new URL(url).hostname)) {
+        headers.Authorization = `Bearer ${token}`;
+        headers.Accept = 'application/octet-stream';
+      }
       const req = mod.get(url, proxy.withAgent('platformUpdate', {
-        headers: { 'User-Agent': 'wanneng2api-shell' },
+        headers,
         timeout: 300000,
       }), (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          this._download(new URL(res.headers.location, url).href, destPart, hop + 1, onProgress).then(resolve, reject);
+          this._download(new URL(res.headers.location, url).href, destPart, hop + 1, onProgress, token).then(resolve, reject);
           return;
         }
         if (res.statusCode !== 200) { res.resume(); return reject(new Error(`下载失败 HTTP ${res.statusCode}`)); }
