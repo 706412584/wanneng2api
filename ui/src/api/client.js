@@ -147,6 +147,9 @@ export const api = new Proxy({
   openPanel: async (id, query) => {
     const r = await request(`/api/platforms/${encodeURIComponent(id)}/open-panel`, { method: 'POST', body: query ? { query } : undefined })
     if (!r || !r.opened) return r
+    // 桌面壳：服务端已通过 shell.openExternal 打开；这里再 window.open
+    // 会被主窗口 setWindowOpenHandler 再开一次，表现为重复两个标签页。
+    if (window.wannengShell?.isDesktop) return r
     // 安卓壳：容器里没有 xdg-open，服务端打开是空操作，改由 App 起系统浏览器。
     if (window.W2ABridge && typeof window.W2ABridge.openExternal === 'function') {
       try { window.W2ABridge.openExternal(r.opened) } catch { /* 打开失败不阻塞业务流程 */ }
