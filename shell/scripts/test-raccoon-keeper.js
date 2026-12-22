@@ -239,6 +239,18 @@ async function main() {
       assert.equal(await claimerErr.raccoonQuotaWindows(id2), null, '账单读不到时应返回 null');
     }
 
+    // 本地领取账本：领取页确认成功后，即使 setting_info/bills 都 403，
+    // 二次打开签到页也必须仍然显示已领取。
+    {
+      const id3 = renewer.list().accounts[0].id;
+      claimer.recordClaim(id3, { date: today, points: 285 });
+      dailyClaim = { business_date_timestamp: midnight, status: 'unknown' };
+      billsAvailable = false;
+      assert.deepEqual(await claimer.claimedToday(id3), { state: 'claimed', points: 285, source: 'local' });
+      assert.throws(() => claimer.recordClaim('no-such-account', { date: today, points: 1 }), /未知的保活账号/);
+      billsAvailable = true;
+    }
+
     // 管理 API：列表、启停、拒绝未知操作
     const api = new ApiServer({
       store: { dataDir, getPlatform: () => null },

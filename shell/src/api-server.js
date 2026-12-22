@@ -650,6 +650,7 @@ class ApiServer {
         if (action === 'remove') return keeper.remove(body.id);
         if (action === 'toggle') return keeper.setEnabled(body.id, !!body.enabled);
         if (action === 'password') return await keeper.setPassword(body.id, body.password);
+        if (action === 'record-claim') return keeper.recordClaim(body.id, { date: body.date, points: body.points });
         if (action === 'claim-token') {
           // 自动领取窗需要该账号当前可用的 access token。
           // 只从 magpie 自己的账号数据里取，验签与有效期都按现状；过期的

@@ -323,6 +323,14 @@ class RaccoonKeeper {
 
   /** 只采信北京时间当天的明确状态，缺失、未知或过期时改查入账流水。 */
   async claimedToday(id) {
+    const today = beijingDay();
+    // 判据零（本地账本）：领取页拿到上游 status=claimed 后由前端回写。
+    // setting_info / bills 都可能被 WAF 403，不能因为查不到就抹掉已领取事实。
+    const local = this._read().accounts.find((row) => row.id === id || row.home === id
+      || (id && row.accountId === id) || (id && row.uid === id));
+    if (local && local.lastClaimDate === today) {
+      return { state: 'claimed', points: Math.floor(Number(local.lastClaimPoints) || 0), source: 'local' };
+    }
     const account = this.claimTokenFor(id);
     if (!account) return null;
     try {
@@ -566,6 +574,22 @@ class RaccoonKeeper {
     if (data.accounts.length === before) throw new Error('未知的保活账号');
     this._write(data);
     return { ok: true, ...this.list() };
+  }
+
+  /** 记录领取页确认过的当日领取结果（本地账本，跨页面/重启保留）。 */
+  recordClaim(id, { date, points } = {}) {
+    const day = String(date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error('领取日期无效');
+    const data = this._read();
+    const row = data.accounts.find((item) => item.id === id || item.home === id
+      || (id && item.accountId === id) || (id && item.uid === id));
+    if (!row) throw new Error('未知的保活账号');
+    row.lastClaimDate = day;
+    row.lastClaimPoints = Math.max(0, Math.floor(Number(points) || 0));
+    row.lastClaimAt = Date.now();
+    row.updatedAt = Date.now();
+    this._write(data);
+    return { ok: true, id: row.id, date: row.lastClaimDate, points: row.lastClaimPoints };
   }
 
   setEnabled(id, enabled) {

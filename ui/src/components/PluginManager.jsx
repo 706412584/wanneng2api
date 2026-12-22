@@ -11,6 +11,24 @@ const hasLoginDraft = (flow) => flow && ['prompt', 'key', 'choose'].includes(flo
 /** 北京时间的“今天”，与内核签到判定同一口径 */
 const todayCN = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
 
+/** 领取页关闭状态 → 已领取结果。页面拿到上游 status=claimed 才算成功；
+ * setting_info/bills 在本机网络会被 WAF 403，不能再拿它否决页面结果。 */
+function claimWindowResult(state) {
+  const text = String(state || '')
+  const hit = text.match(/已领取\s*\+(\d+)/)
+  if (hit) return { state: 'claimed', points: Number(hit[1]) }
+  if (/今日积分已领取过|已领取过/.test(text)) return { state: 'claimed', points: null }
+  return null
+}
+
+/** 把领取页确认过的结果写入保活库，二次打开签到页仍显示已领取。 */
+function persistClaim(id, result) {
+  if (!id || !result) return
+  api.raccoonKeeperAction('record-claim', {
+    id, date: todayCN(), points: result.points ?? 0,
+  }).catch(() => {})
+}
+
 /** 桌面壳存在时才有无痕窗口能力（浏览器管理台没有 IPC） */
 const isDesktop = typeof window !== 'undefined' && !!window.wannengShell?.isDesktop
 
@@ -201,6 +219,13 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
           break
         }
       }
+      const fromWindow = claimWindowResult(claimClosedState.current)
+      if (!confirmed && fromWindow) {
+        persistClaim(id, fromWindow)
+        setClaimedToday((prev) => ({ ...prev, [account.key]: fromWindow }))
+        toast(fromWindow.points != null ? `已领取 +${fromWindow.points}` : '今日积分已领取', 'ok')
+        confirmed = true
+      }
       if (!confirmed && claimClosed.current) {
         // 关窗后补一次终态查询：页面成功后会自己关窗，可能刚好错过轮询。
         const final = await api.raccoonClaimedToday(id).catch(() => null)
@@ -272,6 +297,12 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
               setClaimedToday((prev) => ({ ...prev, [account.key]: check }))
               break
             }
+          }
+          const fromWindow = claimWindowResult(claimClosedState.current)
+          if (!confirmed && fromWindow) {
+            confirmed = true
+            persistClaim(id, fromWindow)
+            setClaimedToday((prev) => ({ ...prev, [account.key]: fromWindow }))
           }
           if (!confirmed && claimClosed.current) {
             const final = await api.raccoonClaimedToday(id).catch(() => null)
