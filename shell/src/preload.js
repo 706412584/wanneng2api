@@ -13,6 +13,12 @@ contextBridge.exposeInMainWorld('wannengShell', {
   openLogin: (url, mode = 'system') => ipcRenderer.invoke('login:open', { url, mode }),
   // 小浣熊每日积分自动领取窗（同源官方滑块，壳内一次性 session）
   openRaccoonClaim: (token, phone) => ipcRenderer.invoke('raccoon:claim', { token, phone }),
+  // 领取窗关闭回调：{ id, phone, state }。用于立刻释放「领取中」状态。
+  onRaccoonClaimClosed: (cb) => {
+    const handler = (_e, info) => cb(info)
+    ipcRenderer.on('raccoon:claim-closed', handler)
+    return () => ipcRenderer.removeListener('raccoon:claim-closed', handler)
+  },
   // 最大化状态变化时回调，按钮图标要跟着切换
   onMaximizeChange: (cb) => {
     const handler = (_e, v) => cb(v)

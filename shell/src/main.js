@@ -11,6 +11,7 @@ const { app, BrowserWindow, dialog, shell, Menu, ipcMain, powerMonitor, powerSav
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const crypto = require('crypto');
 
 const { ConfigStore } = require('./config');
 const { PlatformManager } = require('./platform-manager');
@@ -244,6 +245,8 @@ function openRaccoonClaimWindow({ token, phone }) {
   if (typeof token !== 'string' || !token.trim()) return { ok: false, error: '账号没有可用 token，请先续期或登录' };
   if (claimWindows.size >= 3) return { ok: false, error: '已有多个领取窗口在运行' };
   const claimLog = (msg) => shellLog('info', `[raccoon-claim${phone ? `:${phone}` : ''}] ${msg}`);
+  const claimId = crypto.randomUUID();
+  let lastState = '';
   try {
     const { session } = require('electron');
     const { claimPageHtml } = require('./raccoon-claim-page');
@@ -311,13 +314,21 @@ function openRaccoonClaimWindow({ token, phone }) {
       claimWindows.delete(win);
       claimLog('窗口关闭');
       try { ses.protocol.unhandle('https'); } catch { /* 已销毁 */ }
-      try { ses.clearStorageData(); } catch { /* 已销毁 */ }
+      try { ses.clearStorageData().catch(() => {}); } catch { /* 已销毁 */ }
+      try { ses.clearCache().catch(() => {}); } catch { /* 已销毁 */ }
+      try { ses.clearAuthCache().catch(() => {}); } catch { /* 已销毁 */ }
+      // 通知渲染进程立刻释放「领取中」状态；轮询不需要再空等两分钟。
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('raccoon:claim-closed', {
+          id: claimId, phone: phone || '', state: lastState,
+        });
+      }
     });
     // 页面标题即领取状态（已领取 +300 / 需要拖动滑块 / 失败原因…），
     // 完整留档到 manager.log，下次出问题直接看日志定位。
     win.webContents.on('page-title-update', (_e, title) => {
       const state = String(title || '').replace(/^raccoon-claim:?/i, '').trim();
-      if (state) claimLog(`状态: ${state}`);
+      if (state) { lastState = state; claimLog(`状态: ${state}`); }
     });
     win.webContents.on('did-fail-load', (_e, code, desc, url) => {
       claimLog(`页面加载失败 code=${code} ${desc} ${String(url).slice(0, 80)}`);
@@ -326,7 +337,7 @@ function openRaccoonClaimWindow({ token, phone }) {
     win.loadURL(CLAIM_ORIGIN + CLAIM_PAGE_PATH).then(() => claimLog('领取页已加载')).catch((e) => {
       shellLog('warn', `[raccoon-claim] 领取页加载失败: ${e.message}`);
     });
-    return { ok: true };
+    return { ok: true, id: claimId };
   } catch (e) {
     return { ok: false, error: e.message };
   }

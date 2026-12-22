@@ -106,6 +106,10 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   const [keeperPassword, setKeeperPassword] = useState('')
   // 小浣熊每日积分自动领取（壳内 WebView；按账号记录进行中状态）
   const [claimBusy, setClaimBusy] = useState('')
+  // 当前领取窗 id 与关闭标记：窗口一关就停止轮询并释放按钮
+  const claimWindowId = useRef('')
+  const claimClosed = useRef(false)
+  const claimClosedState = useRef('')
   // 插件报「待领取」但实际已入账的账号（签到判定的最终核对）
   const [claimedToday, setClaimedToday] = useState({})
   // 核对批次号：并发核对只让最新一批落盘，过期批次丢弃
@@ -143,6 +147,18 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, data?.checkin])
 
+  // 领取窗关闭后立刻停止轮询，不再空等两分钟。只认当前窗口 id，
+  // 避免上一个窗的迟到事件影响下一次领取。
+  useEffect(() => {
+    const shell = window.wannengShell
+    if (!isDesktop || !shell?.onRaccoonClaimClosed) return undefined
+    return shell.onRaccoonClaimClosed((info) => {
+      if (!info?.id || info.id !== claimWindowId.current) return
+      claimClosed.current = true
+      claimClosedState.current = info.state || ''
+    })
+  }, [])
+
   /** 打开壳内领取窗：先取该账号的可用 token，再交给 Electron IPC。
    * claimBusy 保持到该账号确认到账或超时——窗口开着期间按钮一直是
    * 「领取中…」，避免用户以为卡住而重复点击开出第二个窗（第二个窗
@@ -150,6 +166,9 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
   const openClaimWindow = async (account) => {
     if (claimBusy) return
     setClaimBusy(account.key)
+    claimWindowId.current = ''
+    claimClosed.current = false
+    claimClosedState.current = ''
     try {
       const id = account.user || account.key
       // 开窗前先复查：内核签到状态有缓存，可能这个号其实已经领过了
@@ -166,22 +185,42 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
       if (!shell?.openRaccoonClaim) throw new Error('此管理台不支持自动领取，请使用桌面壳')
       const opened = await shell.openRaccoonClaim(r.token, r.phone || '')
       if (!opened?.ok) throw new Error(opened?.error || '领取窗口打开失败')
+      claimWindowId.current = opened.id || ''
       toast('领取窗口已打开：滑块自动通过则几秒完成，弹出滑块请拖一下')
-      // 轮询到账（与一键领取同一判据）；到账后按钮才恢复
+      // 轮询到账；窗口一关就停，不再空等 120 秒。
+      let confirmed = false
       for (let i = 0; i < 30; i++) {
+        if (claimClosed.current) break
         await new Promise((res) => setTimeout(res, 4000))
+        if (claimClosed.current) break
         const check = await api.raccoonClaimedToday(id).catch(() => null)
         if (check?.state === 'claimed') {
           setClaimedToday((prev) => ({ ...prev, [account.key]: check }))
           toast(`已领取 +${check.points ?? 300}`, 'ok')
+          confirmed = true
           break
+        }
+      }
+      if (!confirmed && claimClosed.current) {
+        // 关窗后补一次终态查询：页面成功后会自己关窗，可能刚好错过轮询。
+        const final = await api.raccoonClaimedToday(id).catch(() => null)
+        if (final?.state === 'claimed') {
+          setClaimedToday((prev) => ({ ...prev, [account.key]: final }))
+          toast(`已领取 +${final.points ?? 300}`, 'ok')
+        } else if (/禁用|失败|过期|失效/.test(claimClosedState.current)) {
+          toast(claimClosedState.current, 'err')
         }
       }
       refresh()
       onChanged?.()
     } catch (e) {
       toast(`自动领取失败：${e.message}`, 'err')
-    } finally { setClaimBusy('') }
+    } finally {
+      claimWindowId.current = ''
+      claimClosed.current = false
+      claimClosedState.current = ''
+      setClaimBusy('')
+    }
   }
 
   /** 一键自动领取：依次为所有待领取账号打开领取窗（壳一次只保留少量窗口，串行最稳） */
@@ -215,13 +254,18 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
           if (!r?.token) throw new Error('没有可用登录态')
           const shell = window.wannengShell
           if (!shell?.openRaccoonClaim) throw new Error('此管理台不支持自动领取')
+          claimWindowId.current = ''
+          claimClosed.current = false
+          claimClosedState.current = ''
           const opened = await shell.openRaccoonClaim(r.token, r.phone || '')
           if (!opened?.ok) throw new Error(opened?.error || '窗口打开失败')
-          // 轮询到账（流水是最准的终态）；领完/已领过时窗口会自动关闭，
-          // 到账后立即进入下一个，不空等剩余轮询时间。
+          claimWindowId.current = opened.id || ''
+          // 轮询到账（流水是最准的终态）；窗口一关就停，不空等剩余时间。
           let confirmed = false
           for (let i = 0; i < 30; i++) {
+            if (claimClosed.current) break
             await new Promise((res) => setTimeout(res, 4000))
+            if (claimClosed.current) break
             const check = await api.raccoonClaimedToday(id).catch(() => null)
             if (check?.state === 'claimed') {
               confirmed = true
@@ -229,8 +273,19 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
               break
             }
           }
+          if (!confirmed && claimClosed.current) {
+            const final = await api.raccoonClaimedToday(id).catch(() => null)
+            if (final?.state === 'claimed') {
+              confirmed = true
+              setClaimedToday((prev) => ({ ...prev, [account.key]: final }))
+            }
+          }
           if (confirmed) done += 1
-          else toast(`${r.phone || id} 2 分钟内未确认到账：窗口若还开着请拖完滑块，或稍后单独重试`, 'err')
+          else if (claimClosedState.current && /禁用|失败|过期|失效/.test(claimClosedState.current)) {
+            toast(`${r.phone || id}：${claimClosedState.current}`, 'err')
+          } else {
+            toast(`${r.phone || id} 2 分钟内未确认到账：窗口若还开着请拖完滑块，或稍后单独重试`, 'err')
+          }
         } catch (e) {
           toast(`${account.user || '账号'} 领取失败：${e.message}`, 'err')
         }
@@ -238,7 +293,12 @@ export default function PluginManager({ plugin, onClose, onChanged }) {
       toast(done ? `已领取 ${done}/${pending.length} 个账号` : '本轮没有账号完成领取', done ? 'ok' : 'err')
       refresh()
       onChanged?.()
-    } finally { setClaimBusy('') }
+    } finally {
+      claimWindowId.current = ''
+      claimClosed.current = false
+      claimClosedState.current = ''
+      setClaimBusy('')
+    }
   }
 
   const loadKeeper = async () => {

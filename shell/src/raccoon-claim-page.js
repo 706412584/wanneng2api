@@ -70,6 +70,7 @@ function claimPageHtml({ token, origin = 'https://xiaohuanxiong.com', captcha = 
         if (!res.ok || (typeof payload.code === 'number' && payload.code !== 0)) {
           var err = new Error(payload.message || ('HTTP ' + res.status));
           err.code = payload.code;
+          err.bizCode = payload.biz_code || '';
           err.status = res.status;
           throw err;
         }
@@ -165,6 +166,14 @@ function claimPageHtml({ token, origin = 'https://xiaohuanxiong.com', captcha = 
           return;
         }
         if (err.status === 401) { say('登录已过期，请先到保活页续期或重新登录'); return; }
+        // 上游账号被禁用（403 COMMON_USER_DISABLED / code 200009）。
+        // 这是终态，留窗没有意义：明确提示后自动关窗，让按钮立刻释放。
+        if (err.code === 200009 || err.bizCode === 'COMMON_USER_DISABLED'
+          || /user_disabled_error|user disabled/i.test(err.message || '')) {
+          say('账号已被上游禁用，无法领取');
+          setTimeout(function () { try { window.close(); } catch (e) { /* 用户关 */ } }, 1200);
+          return;
+        }
         say('准备领取失败：' + err.message);
       });
   }
